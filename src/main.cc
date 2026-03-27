@@ -731,7 +731,21 @@ int main(int argc, char *argv[]) {
         RedirStdOut r("prefetch.config");
         print_prefetch_table();
     }
-
+    // Output layer info
+    if (is_transformer == 1) {
+        {
+            RedirStdOut r("layers.config");
+            for (size_t i = 0; i < forward_ops.size(); i++)
+                forward_ops[i]->print();
+        }
+        transformer_scheduling_kernels();
+    } else {
+        {
+            RedirStdOut r("layers_end.config");
+            for (size_t i = 0; i < forward_layers.size(); i++)
+                forward_layers[i]->print_name();
+        }
+    }
 
     // Cleanup
     for (int i = 0; i < forward_layers.size(); i++)
