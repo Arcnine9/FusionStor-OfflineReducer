@@ -2428,6 +2428,36 @@ void tensor_second_pass_interval_formation(){
             Assert(!a_interval_started);
         }
     }
+    
+    // ===== 过滤 HookNode 内部的 interval =====
+    // 移除那些 start 和 end 映射到相同 hooktime_id 的 interval
+    std::vector<Hidding_Interval*> filtered_intervals;
+    int removed_count = 0;
+    
+    for (auto* interval : interval_list) {
+        int start_hook = get_tid_by_kid(interval->kernelLevel_interval[0]);
+        int end_hook = get_tid_by_kid(interval->kernelLevel_interval[1]);
+        
+        if (start_hook == end_hook) {
+            // 这是 HookNode 内部的 interval，需要从 tensor 的 hidding_intervals 中也移除
+            Tensor* tensor = interval->the_tensor;
+            auto& tensor_intervals = tensor->hidding_intervals;
+            tensor_intervals.erase(
+                std::remove(tensor_intervals.begin(), tensor_intervals.end(), interval),
+                tensor_intervals.end()
+            );
+            delete interval;  // 释放内存
+            removed_count++;
+        } else {
+            filtered_intervals.push_back(interval);
+        }
+    }
+    
+    if (removed_count > 0) {
+        printf("Filtered %d intra-HookNode intervals (start_hook == end_hook)\n", removed_count);
+    }
+    
+    interval_list = std::move(filtered_intervals);
 }
 
 
