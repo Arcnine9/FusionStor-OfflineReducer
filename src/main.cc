@@ -96,7 +96,13 @@ extern std::vector<Hidding_Interval*> interval_list;
 extern std::vector<EvictionGuide_Entry> EvictionGuide_Table;
 extern std::vector<long> GPU_resident_memory_estimation;
 extern std::vector<double> kernel_time_table;
+extern std::vector<double> hookNode_time_table;
+extern std::vector<double> hookNode_time_table_extended;
 extern std::vector<Hook_Node> hook_nodes;
+
+// Hook profiling
+extern std::string hook_profiling_file;
+extern bool use_hook_profiling;
 // output specifications
 std::string nn_model_input_file;
 std::string orig_kernel_time_file;
@@ -105,6 +111,10 @@ std::string workspace_size_file;
 std::string pf_kernel_time_file;
 std::string stat_output_file;
 std::string output_folder_name;
+
+// Hook profiling
+std::string hook_profiling_file;
+bool use_hook_profiling = false;
 // simulation switches
 bool is_simulation = true;
 bool output_override = false;
@@ -361,6 +371,125 @@ void loadKernelTimes() {
     iprintf("Loading kernel times done\n\n", "");
 }
 
+/**
+ * loadHookNodeTimes - 加载预采样的HookNode级时间信息
+ * 
+ * 构建统一时间轴（动态层数N）：
+ * - hookNode_time_table[0] = 0 (起点)
+ * - hookNode_time_table[1..N] = 正向传播累积时间 (HookID 1-N的fwd时间累加)
+ * - hookNode_time_table[N+1..2N] = 反向传播累积时间 (HookID N-1的bwd时间倒序累加)
+ * - 总大小 = 2N+1
+ * 
+ * 同时构建extended表用于处理跨batch的循环interval
+ */
+void loadHookNodeTimes() {
+    std::ifstream hook_f(hook_profiling_file);
+    if (!hook_f.good()) {
+        eprintf("Cannot open hook profiling file: %s\n", hook_profiling_file.c_str());
+        Assert(false);
+    }
+    
+    // 第一遍扫描：确定层数N
+    std::string line;
+    int layer_count = 0;
+    while (std::getline(hook_f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        layer_count++;
+    }
+    
+    // 重置文件指针
+    hook_f.clear();
+    hook_f.seekg(0, std::ios::beg);
+    
+    const int N = layer_count;  // 层数
+    const int TOTAL_HOOK_NODES = 2 * N;  // 2N个Hook节点
+    
+    // 临时存储解析的时间（微秒）
+    std::vector<double> fwd_times(N + 1, 0.0);  // 索引1-N
+    std::vector<double> bwd_times(N + 1, 0.0);  // 索引1-N
+    
+    int max_hook_id = 0;
+    int line_count = 0;
+    
+    // 解析文件
+    while (std::getline(hook_f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        
+        std::stringstream ss(line);
+        int hook_id;
+        double fwd_us, bwd_us;
+        std::string module, type;
+        char delim;
+        
+        // 格式: hook_id|fwd_us|bwd_us|module|type
+        ss >> hook_id >> delim >> fwd_us >> delim >> bwd_us >> delim;
+        std::getline(ss, module, '|');
+        std::getline(ss, type);
+        
+        if (hook_id < 1 || hook_id > N) {
+            eprintf("Invalid hook_id %d in profiling file (expected 1-%d)\n", hook_id, N);
+            Assert(false);
+        }
+        
+        fwd_times[hook_id] = fwd_us;
+        bwd_times[hook_id] = bwd_us;
+        max_hook_id = std::max(max_hook_id, hook_id);
+        line_count++;
+    }
+    hook_f.close();
+    
+    if (max_hook_id != N) {
+        wprintf("Warning: Expected %d layers, but max hook_id is %d\n", N, max_hook_id);
+    }
+    printf("Loaded %d hook profiling entries (expected %d layers)\n", line_count, N);
+    
+    // 清空并重建时间表
+    hookNode_time_table.clear();
+    hookNode_time_table.resize(TOTAL_HOOK_NODES + 1);  // 0-2N
+    
+    double acc_time = 0.0;
+    hookNode_time_table[0] = 0.0;  // 起点
+    
+    // 阶段1: 正向传播 (1~N)
+    for (int i = 1; i <= N; ++i) {
+        acc_time += fwd_times[i];
+        hookNode_time_table[i] = acc_time;
+    }
+    
+    // 阶段2: 反向传播 (N+1~2N)
+    // 对应HookID N-1，倒序累加反向时间
+    for (int i = N + 1; i <= TOTAL_HOOK_NODES; ++i) {
+        int corresponding_hook = TOTAL_HOOK_NODES - i + 1;  // N, N-1, ..., 1
+        acc_time += bwd_times[corresponding_hook];
+        hookNode_time_table[i] = acc_time;
+    }
+    
+    // 构建Extended表用于循环interval（全局tensor跨batch）
+    hookNode_time_table_extended.clear();
+    hookNode_time_table_extended.resize(TOTAL_HOOK_NODES + 1);  // 复制0-2N
+    for (int j = 0; j <= TOTAL_HOOK_NODES; j++) {
+        hookNode_time_table_extended[j] = hookNode_time_table[j];
+    }
+    
+    // 添加转折点（2N+1）
+    double last_time = hookNode_time_table[TOTAL_HOOK_NODES];
+    hookNode_time_table_extended.push_back(last_time);  // 索引2N+1
+    
+    // 添加第二周期的各个interval
+    for (int j = 1; j <= TOTAL_HOOK_NODES; j++) {
+        double interval_duration = hookNode_time_table[j] - hookNode_time_table[j-1];
+        last_time += interval_duration;
+        hookNode_time_table_extended.push_back(last_time);
+    }
+    
+    printf("HookNode time table built: N=%d, FWD=%.2f ms, BWD=%.2f ms, Total=%.2f ms\n",
+           N, hookNode_time_table[N]/1000.0,
+           (hookNode_time_table[TOTAL_HOOK_NODES] - hookNode_time_table[N])/1000.0,
+           hookNode_time_table[TOTAL_HOOK_NODES]/1000.0);
+    printf("Extended table size: %zu (for cross-batch intervals)\n", 
+           hookNode_time_table_extended.size());
+}
+
 class RedirStdOut {
     public:
         RedirStdOut(std::string filename) {
@@ -438,6 +567,8 @@ int main(int argc, char *argv[]) {
         else if (command == "input_pf_kernel_time_file"){ input_pf_kernel_time_file = value; }
         else if (command == "pf_kernel_time_file")      { pf_kernel_time_file = value; }
         else if (command == "stat_output_file")         { stat_output_file = value; }
+        else if (command == "hook_profiling_file")      { hook_profiling_file = value; }
+        else if (command == "use_hook_profiling")       { use_hook_profiling = std::stoi(value) != 0; }
 
         // ===== Simulation general =====
         else if (command == "is_UVM")                   { is_UVM = std::stoi(value) != 0; }
@@ -563,12 +694,20 @@ int main(int argc, char *argv[]) {
     }
     std::printf("Layer and Kernel info output done\n\n");
     // Load kernel times (required for interval calculation)
-    loadKernelTimes();
-
+    if (use_hook_profiling) {
+        printf("Using HookNode profiling: %s\n", hook_profiling_file.c_str());
+        loadHookNodeTimes();
+    } else {
+        printf("Error: Kernel-level profiling deprecated\n");
+        Assert(false);
+    }
+    init_hook_nodes();
+    printf("Hook Nodes initialized\n\n");
+    
     // Tensor Interval Time calculation
     tensor_first_pass_liveness_analysis();
     tensor_second_pass_interval_formation();
-    get_interval_time();
+    get_hookNode_interval_time();
     
 
     // Export Interval Time to txt file
@@ -613,8 +752,7 @@ int main(int argc, char *argv[]) {
 
 
     //hookable analyze
-    init_hook_nodes();
-    printf("Hook Nodes initialized\n\n");
+
     int hookable_tensor_count = 0;
     long offloadable_size = 0;
     for(size_t i = 0; i < interval_list.size(); i++){

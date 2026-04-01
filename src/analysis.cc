@@ -9,6 +9,7 @@
 #include "codegen.h"
 #include "simulationUtils.h"
 #include "simulator.h"
+#include "printUtils.h"
 
 using Simulator::DataMovementHint;
 using Simulator::PageLocation;
@@ -17,6 +18,10 @@ extern bool can_get_unknown_tensor;
 extern bool can_offload_global_weight;
 extern std::string migration_policy_str;
 extern std::string eviction_policy_str;
+
+// Hook profiling
+extern std::string hook_profiling_file;
+extern bool use_hook_profiling;
 extern std::vector<Model_Layer*> forward_layers;
 extern std::vector<Model_OP*> forward_ops;
 extern std::unordered_map<int, Model_OP*> op_map;
@@ -44,6 +49,7 @@ std::vector<Tensor*> tensor_list;
 std::vector<CUDAKernel> kernel_list;
 std::vector<double> kernel_time_table;
 std::vector<double> hookNode_time_table;
+std::vector<double> hookNode_time_table_extended;
 std::vector<Hidding_Interval*> interval_list;
 std::vector<EvictionGuide_Entry> EvictionGuide_Table;
 std::vector<long> GPU_resident_memory_estimation;
@@ -61,24 +67,37 @@ std::set<OperatorType> hookable_types = {
     };
 
 void init_hook_nodes(){
-    /*初始化hook_node序号按时间顺序完成一次完整的前向+反向，首先对层进行hookable标识，然后走kernel_trace绑定hookID*/
+    /*
+     * 初始化hook_node序号，按时间顺序完成一次完整的前向+反向
+     * 阶段1：遍历forward_layers，标记可hook层，分配hook_id（1~N）
+     * 阶段2：遍历kernel_list，生成2N个Hook_Node（N正向 + N反向）
+     * Loss层不作为独立Hook节点，作为转折点处理
+     */
+    
+    // ===== 阶段1：标记可hook层，分配hook_id =====
     int hook_counter = 1;
+    int num_hookable_layers = 0;
     for (size_t i = 0; i < forward_layers.size(); i++) {
         Model_Layer* layer = forward_layers[i];
-        // 判断当前层的类型是否在可被hook的类型表中
         if (hookable_types.find(layer->operatorr->type) != hookable_types.end()) {
-            layer->be_hooked = true; // 设置为可被hook
-            layer->hook_id = hook_counter++; // 分配hook_id
-            // hook_nodes.push_back(Hook_Node(layer->hook_id, layer->layer_id)); // 创建对应的Hook_Node并添加到hook_nodes中
+            layer->be_hooked = true;
+            layer->hook_id = hook_counter++;
+            num_hookable_layers++;
         } else {
-            layer->be_hooked = false; // 不可被hook
-            layer->hook_id = hook_counter; // 前向时继承后一层的hook_id，使得卸载尽可能晚；反向时后一层hook_id预取尽可能早
+            layer->be_hooked = false;
+            layer->hook_id = hook_counter; // 继承后一层的hook_id
         }
     }
+    
+    const int N = num_hookable_layers;  // 层数
+    
+    // ===== 阶段2：遍历kernel_list，生成2N个Hook_Node =====
     int time_id = 1;
     int forward_count = 0;
     int backward_count = 0;
     bool is_backward = false;
+    int last_hook_layer_kernel_id = -1;
+    
     for(size_t i = 0; i < kernel_list.size(); i++){
         CUDAKernel* kernel = &kernel_list[i];
         Model_Layer* layer = kernel->parent_layer;
@@ -86,39 +105,70 @@ void init_hook_nodes(){
             std::cout<<"[Error] Kernel ID "<<i<<" has no parent layer!"<<std::endl;
             Assert(layer!=nullptr);
         }
-        if(layer->be_hooked){
-            if(i+1 == kernel_list.size())
-            {
-                backward_count++;
-                hook_nodes.push_back(Hook_Node(time_id++, layer->hook_id, layer->layer_id,is_backward,i));
-                kernel->hooktime_id = time_id - 1;
-                break;
-            }
-            if(get_hid_by_kid(i+1)!=layer->hook_id)
-            {
-                if(!is_backward) forward_count++;
-                else backward_count++;
-
-                hook_nodes.push_back(Hook_Node(time_id++, layer->hook_id, layer->layer_id,is_backward,i));
-                kernel->hooktime_id = time_id - 1;
-            }
-            else if(kernel->type_A == AscendKernelType::A_makeLoss) // parent layer is the last forward layer
-            {
-                forward_count++;
-                hook_nodes.push_back(Hook_Node(time_id++, layer->hook_id, layer->layer_id,is_backward,i-1));//end of forward
-                kernel->hooktime_id = time_id - 1;
-            }
-            kernel->hooktime_id = time_id;
-        }
-        else{
-            kernel->hooktime_id = time_id;
-        }
-        if(kernel->type_A == AscendKernelType::A_makeLoss)
-        {
+        
+        // 处理Loss点：作为转折点，不生成独立Hook_Node
+        if(kernel->type_A == AscendKernelType::A_makeLoss){
             is_backward = true;
+            // 将前一个kernel标记为正向最后一个Hook_Node的结束
+            if(last_hook_layer_kernel_id >= 0 && forward_count == N){
+                // 已处理过最后一层正向，无需额外操作
+            }
+            kernel->hooktime_id = N + 1;  // Loss点对应第一层反向
+            continue;
+        }
+        
+        if(layer->be_hooked){
+            // 检查是否是当前层的最后一个kernel
+            bool is_last_kernel_of_layer = false;
+            if(i + 1 == kernel_list.size()) {
+                is_last_kernel_of_layer = true;
+            } else {
+                int next_kid = i + 1;
+                int curr_hook_id = layer->hook_id;
+                // 使用layer->hook_id而不是get_hid_by_kid，因为hooktime_id还未设置
+                CUDAKernel* next_kernel = &kernel_list[next_kid];
+                Model_Layer* next_layer = next_kernel->parent_layer;
+                int next_hook_id = next_layer ? next_layer->hook_id : -1;
+                // 下一个kernel如果属于不同层或Loss点，则当前层结束
+                if(next_hook_id != curr_hook_id || 
+                   next_kernel->type_A == AscendKernelType::A_makeLoss) {
+                    is_last_kernel_of_layer = true;
+                }
+            }
+            
+            if(is_last_kernel_of_layer) {
+                if(!is_backward) {
+                    forward_count++;
+                    last_hook_layer_kernel_id = i;
+                } else {
+                    backward_count++;
+                }
+                
+                // 创建Hook_Node
+                hook_nodes.push_back(Hook_Node(time_id, layer->hook_id, layer->layer_id, is_backward, i));
+                kernel->hooktime_id = time_id;
+                time_id++;
+            } else {
+                // 同层内的后续kernel，继承相同hooktime_id
+                kernel->hooktime_id = time_id;
+            }
+        } else {
+            // 非hook层，继承当前time_id
+            kernel->hooktime_id = time_id;
         }
     }
-    printf("Total Hook Nodes: %lu (Forward: %d, Backward: %d)\n", hook_nodes.size(), forward_count, backward_count);
+    
+    // 验证生成的Hook节点数量
+    int expected_hooks = 2 * N;
+    if((int)hook_nodes.size() != expected_hooks) {
+        std::printf("Warning: Hook nodes count mismatch. Expected %d (2*%d), got %lu\n", 
+                expected_hooks, N, hook_nodes.size());
+        std::printf("  Forward: %d, Backward: %d\n", forward_count, backward_count);
+        // 允许继续执行，但发出警告
+    } else {
+        printf("Total Hook Nodes: %lu (Forward: %d, Backward: %d, N=%d)\n", 
+               hook_nodes.size(), forward_count, backward_count, N);
+    }
 }
 
 int get_hid_by_kid(int kid){
@@ -133,23 +183,20 @@ int get_hid_by_kid(int kid){
 }
 
 int get_tid_by_kid(int kid){
-    if(kid<0 || kid>kernel_list.size()){
-        std::cout<<"[Error] Kernel ID "<<kid<<" is out of range!"<<std::endl;
+    /*
+     * 根据kernel_id获取对应的time_id（1~2N）
+     * - kid < 0: 返回0（起点）
+     * - kid == kernel_list.size(): 返回hook_nodes.size()（终点）
+     * - A_makeLoss kernel: 返回N+1（第一层反向）
+     */
+    if(kid < 0) {
+        return 0;  // 起点
     }
-    Assert(kid>=0 && kid<=kernel_list.size());
-    if(kid == kernel_list.size()){
-        return hook_nodes.size(); //return after all hooks
+    if(kid >= (int)kernel_list.size()) {
+        return hook_nodes.size();  // 终点（2N）
     }
+    
     CUDAKernel* kernel = &kernel_list[kid];
-    // if(kernel->hooktime_id == -1){
-    //     for(int i = kid+1; i < kernel_list.size(); i++){
-    //         CUDAKernel* next_kernel = &kernel_list[i];
-    //         if(next_kernel->hooktime_id != -1){
-    //             return next_kernel->hooktime_id;
-    //         }
-    //     }
-    //     //means no hook layer, so we need to find proper hook layer
-    // }
     Assert(kernel->hooktime_id != -1);
     return kernel->hooktime_id;
 }
@@ -2524,104 +2571,70 @@ void Tensor::print_layer_intervals()
 
 
 void get_interval_time(){
-    int kernel_num = kernel_list.size();
-
-    //Setup a cumulative time list;
-    double time = 0;
-    kernel_time_table.push_back(0);
-    for (int i = 0; i < kernel_num; i++)
-    {
-        time += (double)kernel_list[i].execution_cycles / (double)(GPU_frequency_GHz*1000);
-        kernel_time_table.push_back(time);
-    }
-
-    //Fill the looped extend kernel time table      0 - 2 * kernel_num
-    std::vector<double> kernel_time_table_extended;
-    kernel_time_table_extended.resize(kernel_num);
-    for (int j = 0; j < kernel_num; j++)
-    {
-        kernel_time_table_extended[j] = kernel_time_table[j];
-    }
-    double last_time = kernel_time_table[kernel_num];
-    kernel_time_table_extended.push_back(last_time);
-    for (int j = 0; j < kernel_num; j++)
-    {
-        last_time += (double)kernel_list[j].execution_cycles / (double)(GPU_frequency_GHz*1000);
-        kernel_time_table_extended.push_back(last_time);
-    }
-
-
-    for (int i = 0; i < interval_list.size(); i++)
-    {
-        
-        if (!interval_list[i]->is_looped)
-        {
-            Assert(interval_list[i]->kernelLevel_interval[1] > interval_list[i]->kernelLevel_interval[0]);
-            interval_list[i]->time_estimated = kernel_time_table[interval_list[i]->kernelLevel_interval[1]] - kernel_time_table[interval_list[i]->kernelLevel_interval[0]];
-        }
-        else
-        {
-            Assert(interval_list[i]->kernelLevel_interval[1] < interval_list[i]->kernelLevel_interval[0]);
-            int end = interval_list[i]->kernelLevel_interval[1];
-            int start = interval_list[i]->kernelLevel_interval[0];
-            end += kernel_num;
-            interval_list[i]->time_estimated = kernel_time_table_extended[end] - kernel_time_table_extended[start];
-        }
-    }
-
-    //Sort the intervals
-    // std::sort(interval_list.begin(), interval_list.end(), [](Hidding_Interval* a, Hidding_Interval* b){
-    //     return (a->time_estimated * a->the_tensor->size_in_byte) > (b->time_estimated * b->the_tensor->size_in_byte);
-    // });
-
-    // for (int i = 0; i < interval_list.size(); i++)
-    // {
-    //     interval_list[i]->print();
-    // }
+    /*
+     * 已废弃：Kernel-level时间计算不再使用
+     * 请使用 get_hookNode_interval_time() 代替
+     */
+    eprintf("Error: get_interval_time() is deprecated. Use get_hookNode_interval_time() instead.\n", "");
+    Assert(false);
 }
 
 void get_hookNode_interval_time(){
-    //TODO:: For new profiling method, we cant get kernel level time, layer or hookNode level time is needed to implement.
-    if(true){//layer should be kernel_level_profiling boolean
-        int kernel_num = kernel_list.size();
-        int hook_num = hook_nodes.size();
-        hookNode_time_table.push_back(0);
-        for (int i = 0; i < hook_num; i++)
-        {
-                //TODO: Maybe we need a time for First HookNode start? not 0?
-            //if already get_interval_time()
-            Assert(hook_nodes[i].kernel_id < kernel_time_table.size());
-            hookNode_time_table.push_back(kernel_time_table[hook_nodes[i].kernel_id]);
-        }
-        std::vector<double> hookNode_time_table_extended;
+    /*
+     * 使用HookNode级别的时间表计算interval时间
+     * - 非循环interval: time_estimated = hookNode_time_table[end] - hookNode_time_table[start]
+     * - 循环interval: 使用extended表，将end映射到第二周期
+     * - 允许start >= end的异常情况，此时time_estimated设为0
+     */
+    if(hookNode_time_table.empty()) {
+        eprintf("Error: hookNode_time_table is empty. Call loadHookNodeTimes() first.\n", "");
+        Assert(false);
+    }
+    
+    int hook_num = hook_nodes.size();
+    
+    for (int i = 0; i < (int)interval_list.size(); i++) {
+        Hidding_Interval* interval = interval_list[i];
         
-        hookNode_time_table_extended.resize(hook_num);
-        for (int j = 0; j < hook_num; j++)
-        {
-            hookNode_time_table_extended[j] = hookNode_time_table[j];
+        // 获取对应的HookNode time_id
+        int start_hook = get_tid_by_kid(interval->kernelLevel_interval[0]);
+        int end_hook = get_tid_by_kid(interval->kernelLevel_interval[1]);
+        
+        // 处理异常情况
+        if(start_hook < 0 || end_hook < 0 || 
+           start_hook >= (int)hookNode_time_table.size() || 
+           end_hook >= (int)hookNode_time_table.size()) {
+            printf("\033[93mWarning: Invalid hook index for interval %d: start=%d, end=%d (table size=%zu)\033[0m\n",
+                    i, start_hook, end_hook, hookNode_time_table.size());
+            interval->time_estimated = 0;
+            continue;
         }
-        double last_time = hookNode_time_table[hook_num];
-        hookNode_time_table_extended.push_back(last_time);
-        for (int j = 0; j < hookNode_time_table.size(); j++)
-        {
-            hookNode_time_table_extended.push_back(last_time + hookNode_time_table[j+1]);
-        }
-
-
-        for (int i = 0; i < interval_list.size(); i++)
-        {
-            int end = get_tid_by_kid(interval_list[i]->kernelLevel_interval[1]);
-            int start = get_tid_by_kid(interval_list[i]->kernelLevel_interval[0]);
-            if (!interval_list[i]->is_looped)
-            {
-                Assert(interval_list[i]->kernelLevel_interval[1] > interval_list[i]->kernelLevel_interval[0]);
-                interval_list[i]->time_estimated = hookNode_time_table[end] - hookNode_time_table[start];
+        
+        if (!interval->is_looped) {
+            // 非循环interval
+            if(end_hook <= start_hook) {
+                printf("\033[93mWarning: Non-looped interval %d has end <= start (%d <= %d), setting time to 0\033[0m\n",
+                        i, end_hook, start_hook);
+                interval->time_estimated = 0;
+            } else {
+                interval->time_estimated = hookNode_time_table[end_hook] - hookNode_time_table[start_hook];
             }
-            else
-            {
-                Assert(interval_list[i]->kernelLevel_interval[1] < interval_list[i]->kernelLevel_interval[0]); 
-                end += hook_num;
-                interval_list[i]->time_estimated = hookNode_time_table_extended[end] - hookNode_time_table_extended[start];
+        } else {
+            // 循环interval（跨batch）：使用extended表
+            if(end_hook >= start_hook) {
+                printf("\033[93mWarning: Looped interval %d has end >= start (%d >= %d), setting time to 0\033[0m\n",
+                        i, end_hook, start_hook);
+                interval->time_estimated = 0;
+            } else {
+                // 将end映射到第二周期
+                int extended_end = end_hook + hook_num + 1;  // +1 for turnaround point
+                if(extended_end >= (int)hookNode_time_table_extended.size()) {
+                    printf("\033[93mWarning: Extended index out of range for interval %d: %d (size=%zu)\033[0m\n",
+                            i, extended_end, hookNode_time_table_extended.size());
+                    interval->time_estimated = 0;
+                } else {
+                    interval->time_estimated = hookNode_time_table_extended[extended_end] - hookNode_time_table_extended[start_hook];
+                }
             }
         }
     }
