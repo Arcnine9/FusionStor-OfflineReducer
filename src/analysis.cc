@@ -3571,6 +3571,23 @@ void scheduling_prefetch(){
     }
     target_mem_line = loosen_parameter * target_mem_line;    
     std::cout<<"Target GPU memory line is: "<< target_mem_line << " bytes."<< "ready to alloc and dealloc"<<std::endl;
+
+    // ===== MINDSPEED-STYLE AGGRESSIVE MODE =====
+    bool unlimited_mode = (migration_policy_str == "UNLIMITED");
+    bool aggressive_mode = (migration_policy_str == "AGGRESSIVE" || migration_policy_str == "MINDSPEED" || unlimited_mode);
+    double coverage_ratio = aggressive_mode ? (unlimited_mode ? 9999.0 : 2.0) : 1.0;
+    long min_offload_size = aggressive_mode ? (256 * 1024) : (1024 * 1024);
+    bool allow_unknown = aggressive_mode || can_get_unknown_tensor;
+    double round_decay = aggressive_mode ? 0.80 : 1.0;
+    long effective_target = target_mem_line;
+    if (unlimited_mode) {
+        std::cout << "[UNLIMITED] Mode enabled: NO time constraint, offload as much as possible" << std::endl;
+    } else if (aggressive_mode) {
+        std::cout << "[AGGRESSIVE] Mode enabled: coverage_ratio=" << coverage_ratio 
+                  << ", min_size=" << min_offload_size 
+                  << ", round_decay=" << round_decay << std::endl;
+    }
+    // ============================================
     //Except for A0, pre-deallocation all other tensors  #First pass - to figure out the memory pressure region
     for (int i = 1; i < tensor_list.size(); i++)
     {
@@ -3867,8 +3884,13 @@ void scheduling_prefetch(){
 
     for (int i = 0; i < tot_iter_num; i++)
     {
-        if (check_GPU_OK(target_mem_line))    //If already OK, end this loop
+        if (check_GPU_OK(effective_target))    //If already OK, end this loop
         {
+            if (aggressive_mode && effective_target > (long)(target_mem_line * 0.70)) {
+                effective_target = (long)(effective_target * round_decay);
+                std::cout << "[AGGRESSIVE] Lowering effective target to " << effective_target << std::endl;
+                continue;
+            }
             cold_period_iter = i;
             break;
         }
@@ -3972,7 +3994,7 @@ void scheduling_prefetch(){
             }
             
         }
-        if(can_get_unknown_tensor==false)
+        if(!allow_unknown)
         {
             if(curr_interval->the_tensor->tag == "unknown") //BN V1 and V2 tensor we cannot get
             {
@@ -3982,7 +4004,12 @@ void scheduling_prefetch(){
                 continue;
             }
         }
-        if (check_GPU_OK_interval(target_mem_line, curr_interval->kernelLevel_interval[0], curr_interval->kernelLevel_interval[1]))
+        if (!aggressive_mode && check_GPU_OK_interval(effective_target, curr_interval->kernelLevel_interval[0], curr_interval->kernelLevel_interval[1]))
+        {
+            curr_interval->is_offloaded = true;
+            continue;
+        }
+        if (aggressive_mode && curr_interval->the_tensor->size_in_byte < min_offload_size)
         {
             curr_interval->is_offloaded = true;
             continue;
@@ -3999,7 +4026,7 @@ void scheduling_prefetch(){
         {
             cha = get_tid_by_kid(curr_interval->kernelLevel_interval[1]) + hook_num - get_tid_by_kid(curr_interval->kernelLevel_interval[0]);
         }
-        if (cha==1 || cha==0)
+        if (cha == 0 || (!aggressive_mode && cha == 1))
         {
             curr_interval->is_offloaded = true;
             continue;
@@ -4184,7 +4211,7 @@ void scheduling_prefetch(){
             
         // }
         // else if (curr_interval->time_estimated > cpu_safe_time)
-        if (curr_interval->time_estimated > cpu_safe_time)
+        if (unlimited_mode || curr_interval->time_estimated > cpu_safe_time * coverage_ratio)
         {
             /* code */
             if (!check_CPU_OK(CPU_line - curr_interval->the_tensor->size_in_byte))    //If already full, end this loop iteration
@@ -4210,31 +4237,26 @@ void scheduling_prefetch(){
                 // }
                 // Assert(eviction_clear_index >= 0);
 
-                //NEW: Use PCIe estimation to get the finishing index
                 int pcie_eviction_clear_index = -1;
-                pcie_eviction_clear_index = gpu2pcie_BWgiveIndx(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
-                Assert(pcie_eviction_clear_index>=0);
-
-
-                //Second schedule the prefetch
-                // double prefetch_start_time_precise = hookNode_time_table[curr_interval->kernelLevel_interval[1]] - cpu_prefetch_estimated_time;
-                // int prefetch_start_index = -1;
-                // for (int j = curr_interval->kernelLevel_interval[0]; j < curr_interval->kernelLevel_interval[1]; j++)
-                // {
-                //     if (hookNode_time_table[j] <= prefetch_start_time_precise && hookNode_time_table[j+1] > prefetch_start_time_precise)
-                //     {
-                //         prefetch_start_index = j;
-                //         break;
-                //     }
-                // }
-                // Assert(prefetch_start_index>=0);
-
                 int pcie_prefetch_index = -1;
-                pcie_prefetch_index = pcie2gpu_BWgiveIndx(curr_interval->the_tensor->size_in_byte*1.0, curr_interval->kernelLevel_interval[1]);
-                Assert(pcie_prefetch_index >=0);
+                bool can_offload = false;
 
+                if (unlimited_mode) {
+                    // UNLIMITED: ignore bandwidth model, use ideal boundaries
+                    pcie_eviction_clear_index = get_tid_by_kid(curr_interval->kernelLevel_interval[0]);
+                    pcie_prefetch_index = get_tid_by_kid(curr_interval->kernelLevel_interval[1]);
+                    can_offload = (pcie_prefetch_index > pcie_eviction_clear_index + 1);
+                } else {
+                    //NEW: Use PCIe estimation to get the finishing index
+                    pcie_eviction_clear_index = gpu2pcie_BWgiveIndx(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
+                    Assert(pcie_eviction_clear_index>=0);
 
-                if (pcie_prefetch_index > pcie_eviction_clear_index + 1)
+                    pcie_prefetch_index = pcie2gpu_BWgiveIndx(curr_interval->the_tensor->size_in_byte*1.0, curr_interval->kernelLevel_interval[1]);
+                    Assert(pcie_prefetch_index >=0);
+                    can_offload = (pcie_prefetch_index > pcie_eviction_clear_index + 1);
+                }
+
+                if (can_offload)
                 {
                     //TODO: add pre_alloc to get tensor ptr and store it.
                     DataMovementHint pre_alloc(PageLocation::NOT_KNOWN, PageLocation::IN_GPU, get_tid_by_kid(curr_interval->the_tensor->live_interval[0]), curr_interval->the_tensor);
@@ -4256,8 +4278,10 @@ void scheduling_prefetch(){
                     curr_interval->evict_finish_index = pcie_eviction_clear_index;
                     offloeded_local_intervals.push_back(curr_interval);
 
-                    pcie2gpu_BWsim(curr_interval->the_tensor->size_in_byte, pcie_prefetch_index);
-                    gpu2pcie_BWsim(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
+                    if (!unlimited_mode) {
+                        pcie2gpu_BWsim(curr_interval->the_tensor->size_in_byte, pcie_prefetch_index);
+                        gpu2pcie_BWsim(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
+                    }
                 }
 
                 //minus mem
@@ -4272,34 +4296,43 @@ void scheduling_prefetch(){
             {
 
                 
-                //Find the finished(clear) index
-                double eviction_finish_time = hookNode_time_table[get_tid_by_kid(curr_interval->kernelLevel_interval[0])] + cpu_movement_estimated_time;
                 int eviction_clear_index = -1;
-                for (int j = get_tid_by_kid(curr_interval->kernelLevel_interval[0]); j < get_tid_by_kid(curr_interval->kernelLevel_interval[1]) + hook_num; j++)  // j is the extended table index
-                {
-                    if (hookNode_time_table_extended[j] <= eviction_finish_time && hookNode_time_table_extended[j+1] > eviction_finish_time)
-                    {
-                        eviction_clear_index = j;
-                        break;
-                    }
-                }
-                Assert(eviction_clear_index >= 0);
-
-
-                //Second schedule the prefetch
-                double prefetch_start_time_precise = hookNode_time_table_extended[get_tid_by_kid(curr_interval->kernelLevel_interval[1]) + hook_num] - cpu_prefetch_estimated_time;
                 int prefetch_start_index = -1;
-                for (int j = get_tid_by_kid(curr_interval->kernelLevel_interval[0]); j < get_tid_by_kid(curr_interval->kernelLevel_interval[1]) + hook_num; j++)
-                {
-                    if (hookNode_time_table_extended[j] <= prefetch_start_time_precise && hookNode_time_table_extended[j+1] > prefetch_start_time_precise)
-                    {
-                        prefetch_start_index = j;
-                        break;
-                    }
-                }
-                Assert(prefetch_start_index>=0);
+                bool can_offload = false;
 
-                if (prefetch_start_index!=get_tid_by_kid(curr_interval->kernelLevel_interval[0]))
+                if (unlimited_mode) {
+                    // UNLIMITED: ignore bandwidth model, use ideal boundaries
+                    eviction_clear_index = get_tid_by_kid(curr_interval->kernelLevel_interval[0]);
+                    prefetch_start_index = get_tid_by_kid(curr_interval->kernelLevel_interval[1]);
+                    can_offload = (prefetch_start_index != get_tid_by_kid(curr_interval->kernelLevel_interval[0]));
+                } else {
+                    //Find the finished(clear) index
+                    double eviction_finish_time = hookNode_time_table[get_tid_by_kid(curr_interval->kernelLevel_interval[0])] + cpu_movement_estimated_time;
+                    for (int j = get_tid_by_kid(curr_interval->kernelLevel_interval[0]); j < get_tid_by_kid(curr_interval->kernelLevel_interval[1]) + hook_num; j++)  // j is the extended table index
+                    {
+                        if (hookNode_time_table_extended[j] <= eviction_finish_time && hookNode_time_table_extended[j+1] > eviction_finish_time)
+                        {
+                            eviction_clear_index = j;
+                            break;
+                        }
+                    }
+                    Assert(eviction_clear_index >= 0);
+
+                    //Second schedule the prefetch
+                    double prefetch_start_time_precise = hookNode_time_table_extended[get_tid_by_kid(curr_interval->kernelLevel_interval[1]) + hook_num] - cpu_prefetch_estimated_time;
+                    for (int j = get_tid_by_kid(curr_interval->kernelLevel_interval[0]); j < get_tid_by_kid(curr_interval->kernelLevel_interval[1]) + hook_num; j++)
+                    {
+                        if (hookNode_time_table_extended[j] <= prefetch_start_time_precise && hookNode_time_table_extended[j+1] > prefetch_start_time_precise)
+                        {
+                            prefetch_start_index = j;
+                            break;
+                        }
+                    }
+                    Assert(prefetch_start_index>=0);
+                    can_offload = (prefetch_start_index != get_tid_by_kid(curr_interval->kernelLevel_interval[0]));
+                }
+
+                if (can_offload)
                 {
                     DataMovementHint pre_alloc(PageLocation::NOT_KNOWN, PageLocation::IN_GPU, get_tid_by_kid(curr_interval->the_tensor->live_interval[0]), curr_interval->the_tensor);
                     movement_hints.push_back(pre_alloc);
@@ -4329,6 +4362,21 @@ void scheduling_prefetch(){
 
             CPU_add_update_interval(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0], curr_interval->kernelLevel_interval[1]);
 
+            // ===== MEM_PRIORITY: early stop when peak is below target =====
+            if (aggressive_mode) {
+                long current_hill = 0;
+                for (int k = 0; k < hook_num; k++) {
+                    if (GPU_resident_memory_estimation[k] > current_hill) current_hill = GPU_resident_memory_estimation[k];
+                }
+                if (current_hill < target_mem_line) {
+                    std::cout << "[MEM_PRIORITY] Early stop at iter " << i 
+                              << ": hill_mem=" << current_hill 
+                              << " < target=" << target_mem_line << std::endl;
+                    cold_period_iter = i;
+                    break;
+                }
+            }
+            // =============================================================
         }        
         
 
@@ -4545,7 +4593,7 @@ void scheduling_prefetch(){
 
 
     std::cout<<"BW Estimation:"<<std::endl;
-    //print_BW_estimations();
+    print_BW_estimations();
 
 
     std::cout<<"Now scheduling local prefetch!"<<std::endl;
@@ -4562,7 +4610,8 @@ void scheduling_prefetch(){
         int iindx = current_interv->original_prefetch_index;
         while (iindx > current_interv->evict_finish_index + 1)
         {
-            if (target_mem_line > GPU_resident_memory_estimation[iindx - 1])
+            long threshold = aggressive_mode ? (long)(target_mem_line * 0.90) : target_mem_line;
+            if (threshold > GPU_resident_memory_estimation[iindx - 1])
             {
                 iindx--;
             }
@@ -4571,6 +4620,7 @@ void scheduling_prefetch(){
                 break;
             }
         }
+        // MEM_PRIORITY: keep default prefetch timing; sync cost is accepted for lower memory
         
         DataMovementHint pre_fetch(PageLocation::IN_CPU, PageLocation::IN_GPU, iindx - 1, current_interv->the_tensor);
         movement_hints.push_back(pre_fetch);
