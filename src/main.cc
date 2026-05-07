@@ -82,6 +82,7 @@ extern double SSD_read_latency_us;
 extern double SSD_write_latency_us;
 extern double SSD_latency_us; // Upper bound
 extern double delta_parameter;
+extern double extra_wait_budget_ratio;
 
 // Tensor configurations
 extern long long memory_offset_intermediate;
@@ -594,6 +595,7 @@ int main(int argc, char *argv[]) {
         else if (command == "PCIe_latency_us")          { PCIe_latency_us = std::stod(value); }
         else if (command == "PCIe_batch_size_page")     { PCIe_batch_size_in_page = std::stoi(value); }
         else if (command == "delta_parameter")          { delta_parameter = std::stod(value); }
+        else if (command == "extra_wait_budget_ratio")  { extra_wait_budget_ratio = std::stod(value); }
 
         // ===== Comments or empty =====
         else if (command == "#" || command == "")       {}

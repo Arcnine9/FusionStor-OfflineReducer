@@ -15,6 +15,7 @@ using Simulator::DataMovementHint;
 using Simulator::PageLocation;
 
 extern bool can_get_unknown_tensor;
+extern double extra_wait_budget_ratio;
 extern bool can_offload_global_weight;
 extern std::string migration_policy_str;
 extern std::string eviction_policy_str;
@@ -39,6 +40,7 @@ double CPU_memory_line_GB = -1;
 double SSD_latency_us = -1;
 double system_latency_us = -1;
 double delta_parameter = -1;
+double extra_wait_budget_ratio = 0.0;
 double loosen_parameter = 1;
 
 long long memory_offset_intermediate = 0;
@@ -3256,6 +3258,40 @@ void ssd2gpu_BWsim(long tensor_size, int fetch_index){
 }
 
 
+// ===== Ideal bandwidth functions (ignore congestion/full) =====
+// These calculate the "ideal" finish index assuming no bandwidth competition.
+int gpu2pcie_BWgiveIndx_ideal(long tensor_size, int offload_index){
+    long rest_size = tensor_size;
+    int curr_index = offload_index;
+    curr_index = get_tid_by_kid(curr_index);
+    while (rest_size > 0 && curr_index < hook_nodes.size())
+    {
+        rest_size -= gpu2pcie_BW_estimation[curr_index].capacity;
+        if (rest_size <= 0 || curr_index == hook_nodes.size()-1)
+        {
+            break;
+        }
+        curr_index++;
+    }
+    return curr_index;
+}
+
+int pcie2gpu_BWgiveIndx_ideal(long tensor_size, int needed_index){
+    long rest_size = tensor_size;
+    needed_index = get_tid_by_kid(needed_index);
+    int curr_index = needed_index - 1;
+    while (rest_size > 0 && curr_index >= 0)
+    {
+        rest_size -= pcie2gpu_BW_estimation[curr_index].capacity;
+        if (rest_size <= 0 || curr_index == 0)
+        {
+            break;
+        }
+        curr_index--;
+    }
+    return curr_index;
+}
+
 int pcie2gpu_BWgiveIndx(long tensor_size, int needed_index){
     long rest_size = tensor_size;
     needed_index = get_tid_by_kid(needed_index);
@@ -3580,6 +3616,16 @@ void scheduling_prefetch(){
     bool allow_unknown = aggressive_mode || can_get_unknown_tensor;
     double round_decay = aggressive_mode ? 0.80 : 1.0;
     long effective_target = target_mem_line;
+    // ===== Extra Wait Budget Pool =====
+    double extra_wait_budget_us = 0;
+    int wait_budget_used_count = 0;
+    if (extra_wait_budget_ratio > 0 && !unlimited_mode) {
+        double total_compute_time_ms = hookNode_time_table[hook_num] - hookNode_time_table[0];
+        extra_wait_budget_us = total_compute_time_ms * 1000.0 * extra_wait_budget_ratio;
+        std::cout << "[WAIT-BUDGET] Extra wait budget: " << extra_wait_budget_us / 1000.0 
+                  << " ms (ratio=" << extra_wait_budget_ratio << ")" << std::endl;
+    }
+
     if (unlimited_mode) {
         std::cout << "[UNLIMITED] Mode enabled: NO time constraint, offload as much as possible" << std::endl;
     } else if (aggressive_mode) {
@@ -3994,15 +4040,14 @@ void scheduling_prefetch(){
             }
             
         }
-        if(!allow_unknown)
+        // Hook-based swap_manager can only capture output tensors at runtime.
+        // Non-output tags (unknown/input/d_input) are invisible to module hooks,
+        // so offloading them wastes CPU memory budget and reduces effective coverage.
+        if(curr_interval->the_tensor->tag != "output")
         {
-            if(curr_interval->the_tensor->tag == "unknown") //BN V1 and V2 tensor we cannot get
-            {
-                // std::cout<<" Tensor id: " << curr_interval->the_tensor->tensor_id << " is unknown type, cannot offload it." <<std::endl;
-                curr_interval->is_offloaded = true;
-                tag_failed_count++;
-                continue;
-            }
+            curr_interval->is_offloaded = true;
+            tag_failed_count++;
+            continue;
         }
         if (!aggressive_mode && check_GPU_OK_interval(effective_target, curr_interval->kernelLevel_interval[0], curr_interval->kernelLevel_interval[1]))
         {
@@ -4242,9 +4287,12 @@ void scheduling_prefetch(){
                 bool can_offload = false;
 
                 if (unlimited_mode) {
-                    // UNLIMITED: ignore bandwidth model, use ideal boundaries
-                    pcie_eviction_clear_index = get_tid_by_kid(curr_interval->kernelLevel_interval[0]);
-                    pcie_prefetch_index = get_tid_by_kid(curr_interval->kernelLevel_interval[1]);
+                    // UNLIMITED: ignore bandwidth model, but still need eviction_clear > eviction_start
+                    int eviction_start_index = get_tid_by_kid(curr_interval->kernelLevel_interval[0]);
+                    int prefetch_start_index = get_tid_by_kid(curr_interval->kernelLevel_interval[1]);
+                    // Reserve at least 1 hook node for transfer to finish
+                    pcie_eviction_clear_index = std::min(eviction_start_index + 1, prefetch_start_index - 1);
+                    pcie_prefetch_index = prefetch_start_index;
                     can_offload = (pcie_prefetch_index > pcie_eviction_clear_index + 1);
                 } else {
                     //NEW: Use PCIe estimation to get the finishing index
@@ -4254,6 +4302,37 @@ void scheduling_prefetch(){
                     pcie_prefetch_index = pcie2gpu_BWgiveIndx(curr_interval->the_tensor->size_in_byte*1.0, curr_interval->kernelLevel_interval[1]);
                     Assert(pcie_prefetch_index >=0);
                     can_offload = (pcie_prefetch_index > pcie_eviction_clear_index + 1);
+                    
+                    // ===== Extra Wait Budget Borrowing =====
+                    // If normal BW simulation says "no", try borrowing wait time from the pool.
+                    if (!can_offload && extra_wait_budget_us > 0) {
+                        int ideal_eviction_index = gpu2pcie_BWgiveIndx_ideal(
+                            curr_interval->the_tensor->size_in_byte, 
+                            curr_interval->kernelLevel_interval[0]
+                        );
+                        int ideal_prefetch_index = pcie2gpu_BWgiveIndx_ideal(
+                            curr_interval->the_tensor->size_in_byte, 
+                            curr_interval->kernelLevel_interval[1]
+                        );
+                        
+                        // Ideal BW must itself allow offload, otherwise even waiting won't help
+                        if (ideal_prefetch_index > ideal_eviction_index + 1) {
+                            double need_wait_us = 0;
+                            int from_idx = std::min(pcie_eviction_clear_index, ideal_eviction_index);
+                            int to_idx = std::max(pcie_eviction_clear_index, ideal_eviction_index);
+                            for (int j = from_idx; j < to_idx && j < hook_num; j++) {
+                                need_wait_us += (hookNode_time_table[j+1] - hookNode_time_table[j]) * 1000.0;
+                            }
+                            
+                            if (need_wait_us <= extra_wait_budget_us) {
+                                extra_wait_budget_us -= need_wait_us;
+                                pcie_eviction_clear_index = ideal_eviction_index;
+                                pcie_prefetch_index = ideal_prefetch_index;
+                                can_offload = true;
+                                wait_budget_used_count++;
+                            }
+                        }
+                    }
                 }
 
                 if (can_offload)
