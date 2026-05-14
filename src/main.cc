@@ -124,6 +124,7 @@ bool is_compile = true;
 bool is_run = true;
 int compile_max_thread_num = -1;
 bool is_cudnn = false;
+bool pure_analysis_mode = false;
 
 // random devices
 std::mt19937 rand_device;
@@ -596,6 +597,7 @@ int main(int argc, char *argv[]) {
         else if (command == "PCIe_batch_size_page")     { PCIe_batch_size_in_page = std::stoi(value); }
         else if (command == "delta_parameter")          { delta_parameter = std::stod(value); }
         else if (command == "extra_wait_budget_ratio")  { extra_wait_budget_ratio = std::stod(value); }
+        else if (command == "pure_analysis_mode")       { pure_analysis_mode = std::stoi(value) != 0; }
 
         // ===== Comments or empty =====
         else if (command == "#" || command == "")       {}
@@ -696,7 +698,9 @@ int main(int argc, char *argv[]) {
     }
     std::printf("Layer and Kernel info output done\n\n");
     // Load kernel times (required for interval calculation)
-    if (use_hook_profiling) {
+    if (pure_analysis_mode) {
+        printf("Pure analysis mode: skipping kernel time loading\n\n");
+    } else if (use_hook_profiling) {
         printf("Using HookNode profiling: %s\n", hook_profiling_file.c_str());
         loadHookNodeTimes();
     } else {
@@ -802,7 +806,7 @@ int main(int argc, char *argv[]) {
 
 
     //TODO: based on hookable layers, do tensor mem analysis. then eventCreato
-    {
+    if (!pure_analysis_mode) {
         RedirStdOut r("hookNode_time.config"); // 将输出重定向到文件
         print_hookNode_time_table();
     }
@@ -862,14 +866,16 @@ int main(int argc, char *argv[]) {
     //         }
     //     }
     // }
-    {
-        RedirStdOut r("mem_estimate.config");
-        scheduling_prefetch();
-    }
-    
-    {
-        RedirStdOut r("prefetch.config");
-        print_prefetch_table();
+    if (!pure_analysis_mode) {
+        {
+            RedirStdOut r("mem_estimate.config");
+            scheduling_prefetch();
+        }
+        
+        {
+            RedirStdOut r("prefetch.config");
+            print_prefetch_table();
+        }
     }
     // Output layer info
     if (is_transformer == 1) {

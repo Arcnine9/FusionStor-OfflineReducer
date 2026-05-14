@@ -2617,10 +2617,14 @@ void get_hookNode_interval_time(){
      * - 非循环interval: time_estimated = hookNode_time_table[end] - hookNode_time_table[start]
      * - 循环interval: 使用extended表，将end映射到第二周期
      * - 允许start >= end的异常情况，此时time_estimated设为0
+     * - 纯分析模式下时间表为空，所有time_estimated设为0
      */
     if(hookNode_time_table.empty()) {
-        eprintf("Error: hookNode_time_table is empty. Call loadHookNodeTimes() first.\n", "");
-        Assert(false);
+        wprintf("Warning: hookNode_time_table is empty. All interval times will be 0.\n", "");
+        for (int i = 0; i < (int)interval_list.size(); i++) {
+            interval_list[i]->time_estimated = 0;
+        }
+        return;
     }
     
     int hook_num = hook_nodes.size();
