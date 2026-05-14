@@ -294,49 +294,169 @@ void UserBlock::Analysis(){
         }
         else if (!strcmp(name->GetIdName(), "Bottleneck"))
         {
+            // Bottleneck forward in PyTorch:
+            //   conv1->bn1->relu->conv2->bn2->relu->conv3->bn3->[downsample]->add->relu
+            // model_info lists only one relu module (reused in-place),
+            // but the actual trace contains three ReLU invocations.
+            // We insert the two missing ReLUs and rewire Add/final-ReLU.
+            yyltype random;
+
             if (layers->NumElements()==8)  //It has downsample
             {
-                //Create new "Add" layer
+                int base = forward_layers.size() - 9; // index of conv1 in this block
+
+                // Insert ReLU after bn1
+                Operatorr* relu1_op = new ReLU(random, true);
+                Model_Layer* relu1_layer = new Model_Layer(relu1_op, layer_id++);
+                forward_layers.insert(forward_layers.begin() + base + 2, relu1_layer);
+
+                // Wire relu1 between bn1 and conv2
+                Model_Layer* bn1 = forward_layers[base + 1];
+                Model_Layer* conv2 = forward_layers[base + 3]; // shifted by 1 insert
+                bn1->next_layers.clear();
+                bn1->next_layers.push_back(relu1_layer);
+                relu1_layer->previous_layers.push_back(bn1);
+                relu1_layer->next_layers.push_back(conv2);
+                for (auto it = conv2->previous_layers.begin(); it != conv2->previous_layers.end(); ++it) {
+                    if (*it == bn1) {
+                        *it = relu1_layer;
+                        break;
+                    }
+                }
+
+                // Insert ReLU after bn2 (now at base+4 after first insert)
+                Operatorr* relu2_op = new ReLU(random, true);
+                Model_Layer* relu2_layer = new Model_Layer(relu2_op, layer_id++);
+                forward_layers.insert(forward_layers.begin() + base + 4, relu2_layer);
+
+                // Wire relu2 between bn2 and conv3
+                Model_Layer* bn2 = forward_layers[base + 4];
+                Model_Layer* conv3 = forward_layers[base + 6]; // shifted
+                bn2->next_layers.clear();
+                bn2->next_layers.push_back(relu2_layer);
+                relu2_layer->previous_layers.push_back(bn2);
+                relu2_layer->next_layers.push_back(conv3);
+                for (auto it = conv3->previous_layers.begin(); it != conv3->previous_layers.end(); ++it) {
+                    if (*it == bn2) {
+                        *it = relu2_layer;
+                        break;
+                    }
+                }
+
+                // Layout after insertions:
+                // base+0:conv1, +1:bn1, +2:relu1, +3:conv2, +4:bn2, +5:relu2,
+                // +6:conv3, +7:bn3, +8:relu(existing), +9:ds_conv, +10:ds_bn
+                Model_Layer* block_input = forward_layers[base]->previous_layers[0];
+                Model_Layer* bn3 = forward_layers[base + 7];
+                Model_Layer* relu_existing = forward_layers[base + 8];
+                Model_Layer* ds_conv = forward_layers[base + 9];
+                Model_Layer* ds_bn = forward_layers[base + 10];
+
+                // Downsample path should start from block_input, not from relu
+                for (auto it = ds_conv->previous_layers.begin(); it != ds_conv->previous_layers.end(); ) {
+                    if (*it == relu_existing) it = ds_conv->previous_layers.erase(it);
+                    else ++it;
+                }
+                for (auto it = relu_existing->next_layers.begin(); it != relu_existing->next_layers.end(); ) {
+                    if (*it == ds_conv) it = relu_existing->next_layers.erase(it);
+                    else ++it;
+                }
+                ds_conv->previous_layers.push_back(block_input);
+                block_input->next_layers.push_back(ds_conv);
+
+                // bn3 output goes to Add, not directly to relu
+                for (auto it = relu_existing->previous_layers.begin(); it != relu_existing->previous_layers.end(); ) {
+                    if (*it == bn3) it = relu_existing->previous_layers.erase(it);
+                    else ++it;
+                }
+                for (auto it = bn3->next_layers.begin(); it != bn3->next_layers.end(); ) {
+                    if (*it == relu_existing) it = bn3->next_layers.erase(it);
+                    else ++it;
+                }
+
+                // Create Add layer
                 Operatorr* add_op = new AddOp();
-                Model_Layer* add_layer = new Model_Layer(add_op, layer_id);
+                Model_Layer* add_layer = new Model_Layer(add_op, layer_id++);
                 forward_layers.push_back(add_layer);
-                layer_id++;
 
-
-                int n = forward_layers.size();
-                //downsample connected to last block
-                forward_layers[n-3]->previous_layers.clear();
-                forward_layers[n-3]->previous_layers.push_back(forward_layers[n-11]);
-                forward_layers[n-11]->next_layers.push_back(forward_layers[n-3]);
-
-                //downsample disconnected to relu
-                forward_layers[n-4]->next_layers.clear();
-
-                //Connect Add layer
-                forward_layers[n-4]->next_layers.push_back(forward_layers[n-1]);
-                forward_layers[n-1]->previous_layers.push_back(forward_layers[n-4]);
-                forward_layers[n-2]->next_layers.push_back(forward_layers[n-1]);
-                forward_layers[n-1]->previous_layers.push_back(forward_layers[n-2]);
-
+                // Wire: bn3 -> Add, ds_bn -> Add, Add -> relu_existing
+                bn3->next_layers.push_back(add_layer);
+                add_layer->previous_layers.push_back(bn3);
+                ds_bn->next_layers.push_back(add_layer);
+                add_layer->previous_layers.push_back(ds_bn);
+                add_layer->next_layers.push_back(relu_existing);
+                relu_existing->previous_layers.push_back(add_layer);
             }
-            else
+            else  // No downsample
             {
-                //Create new "Add" layer
+                int base = forward_layers.size() - 7; // index of conv1 in this block
+
+                // Insert ReLU after bn1
+                Operatorr* relu1_op = new ReLU(random, true);
+                Model_Layer* relu1_layer = new Model_Layer(relu1_op, layer_id++);
+                forward_layers.insert(forward_layers.begin() + base + 2, relu1_layer);
+
+                Model_Layer* bn1 = forward_layers[base + 1];
+                Model_Layer* conv2 = forward_layers[base + 3];
+                bn1->next_layers.clear();
+                bn1->next_layers.push_back(relu1_layer);
+                relu1_layer->previous_layers.push_back(bn1);
+                relu1_layer->next_layers.push_back(conv2);
+                for (auto it = conv2->previous_layers.begin(); it != conv2->previous_layers.end(); ++it) {
+                    if (*it == bn1) {
+                        *it = relu1_layer;
+                        break;
+                    }
+                }
+
+                // Insert ReLU after bn2 (now at base+4)
+                Operatorr* relu2_op = new ReLU(random, true);
+                Model_Layer* relu2_layer = new Model_Layer(relu2_op, layer_id++);
+                forward_layers.insert(forward_layers.begin() + base + 4, relu2_layer);
+
+                Model_Layer* bn2 = forward_layers[base + 4];
+                Model_Layer* conv3 = forward_layers[base + 6];
+                bn2->next_layers.clear();
+                bn2->next_layers.push_back(relu2_layer);
+                relu2_layer->previous_layers.push_back(bn2);
+                relu2_layer->next_layers.push_back(conv3);
+                for (auto it = conv3->previous_layers.begin(); it != conv3->previous_layers.end(); ++it) {
+                    if (*it == bn2) {
+                        *it = relu2_layer;
+                        break;
+                    }
+                }
+
+                // Layout after insertions:
+                // base+0:conv1, +1:bn1, +2:relu1, +3:conv2, +4:bn2, +5:relu2,
+                // +6:conv3, +7:bn3, +8:relu(existing)
+                Model_Layer* block_input = forward_layers[base]->previous_layers[0];
+                Model_Layer* bn3 = forward_layers[base + 7];
+                Model_Layer* relu_existing = forward_layers[base + 8];
+
+                // bn3 output goes to Add, not directly to relu
+                for (auto it = relu_existing->previous_layers.begin(); it != relu_existing->previous_layers.end(); ) {
+                    if (*it == bn3) it = relu_existing->previous_layers.erase(it);
+                    else ++it;
+                }
+                for (auto it = bn3->next_layers.begin(); it != bn3->next_layers.end(); ) {
+                    if (*it == relu_existing) it = bn3->next_layers.erase(it);
+                    else ++it;
+                }
+
+                // Create Add layer
                 Operatorr* add_op = new AddOp();
-                Model_Layer* add_layer = new Model_Layer(add_op, layer_id);
+                Model_Layer* add_layer = new Model_Layer(add_op, layer_id++);
                 forward_layers.push_back(add_layer);
-                layer_id++;
 
-                int n = forward_layers.size();
-
-                forward_layers[n-1]->previous_layers.push_back(forward_layers[n-9]);
-                forward_layers[n-9]->next_layers.push_back(forward_layers[n-1]);
-                forward_layers[n-2]->next_layers.push_back(forward_layers[n-1]);
-                forward_layers[n-1]->previous_layers.push_back(forward_layers[n-2]);
-
+                // Wire: bn3 -> Add, block_input -> Add, Add -> relu_existing
+                bn3->next_layers.push_back(add_layer);
+                add_layer->previous_layers.push_back(bn3);
+                add_layer->previous_layers.push_back(block_input);
+                block_input->next_layers.push_back(add_layer);
+                add_layer->next_layers.push_back(relu_existing);
+                relu_existing->previous_layers.push_back(add_layer);
             }
-            
-            
         }
     }
     if (is_inception)
