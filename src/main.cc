@@ -648,7 +648,7 @@ int main(int argc, char *argv[]) {
     printf("ready to yyparse\n");
     yyparse();
 
-    std::ofstream log_file("Inception_layer_list.txt");
+    std::ofstream log_file("layer_list.txt");
     std::streambuf* cout_buf = std::cout.rdbuf(); // 保存原缓冲区
     std::cout.rdbuf(log_file.rdbuf());            // 重定向到文件
 
@@ -889,7 +889,7 @@ int main(int argc, char *argv[]) {
         {
             RedirStdOut r("layers_end.config");
             for (size_t i = 0; i < forward_layers.size(); i++)
-                forward_layers[i]->print_name();
+                forward_layers[i]->print();
         }
     }
 

@@ -220,6 +220,29 @@ Model_Layer::Model_Layer(Operatorr* op, int id){
     N = C = H = W = 0;
     layer_id = id;
     operatorr = op;
+    input_activation = nullptr;
+    output_activation = nullptr;
+    weight = nullptr;
+    d_input = nullptr;
+    d_output = nullptr;
+    d_weight = nullptr;
+    bias = nullptr;
+    d_bias = nullptr;
+    alpha_and_beta = nullptr;
+    d_alpha_and_beta = nullptr;
+    running_m = nullptr;
+    running_v = nullptr;
+    mu = nullptr;
+    var = nullptr;
+    v1 = nullptr;
+    v2 = nullptr;
+    d_mu = nullptr;
+    d_var = nullptr;
+    d_v1 = nullptr;
+    d_v2 = nullptr;
+    musk_array = nullptr;
+    get_scale_num_layer = nullptr;
+    inplace = false;
 }
 
 

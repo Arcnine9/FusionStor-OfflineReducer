@@ -305,14 +305,38 @@ void UserBlock::Analysis(){
             {
                 int base = forward_layers.size() - 9; // index of conv1 in this block
 
+                // Save layer pointers before we start inserting
+                Model_Layer* conv1 = forward_layers[base];
+                Model_Layer* bn1 = forward_layers[base + 1];
+                Model_Layer* conv2 = forward_layers[base + 2];
+                Model_Layer* bn2 = forward_layers[base + 3];
+                Model_Layer* conv3 = forward_layers[base + 4];
+                Model_Layer* bn3 = forward_layers[base + 5];
+                Model_Layer* relu_existing = forward_layers[base + 6];
+                Model_Layer* ds_conv = forward_layers[base + 7];
+                Model_Layer* ds_bn = forward_layers[base + 8];
+                Model_Layer* block_input = conv1->previous_layers[0];
+
+                // Insert ReLU after bn2 (from back to front to keep indices valid)
+                Operatorr* relu2_op = new ReLU(random, true);
+                Model_Layer* relu2_layer = new Model_Layer(relu2_op, layer_id++);
+                forward_layers.insert(forward_layers.begin() + base + 4, relu2_layer);
+
                 // Insert ReLU after bn1
                 Operatorr* relu1_op = new ReLU(random, true);
                 Model_Layer* relu1_layer = new Model_Layer(relu1_op, layer_id++);
                 forward_layers.insert(forward_layers.begin() + base + 2, relu1_layer);
 
-                // Wire relu1 between bn1 and conv2
-                Model_Layer* bn1 = forward_layers[base + 1];
-                Model_Layer* conv2 = forward_layers[base + 3]; // shifted by 1 insert
+                // Move the existing relu to the end (after Add)
+                forward_layers.erase(forward_layers.begin() + base + 8);
+                // Create Add layer
+                Operatorr* add_op = new AddOp();
+                Model_Layer* add_layer = new Model_Layer(add_op, layer_id++);
+                // Order: ... ds_bn, Add, relu_existing
+                forward_layers.push_back(add_layer);
+                forward_layers.push_back(relu_existing);
+
+                // Rewire relu1: bn1 -> relu1 -> conv2
                 bn1->next_layers.clear();
                 bn1->next_layers.push_back(relu1_layer);
                 relu1_layer->previous_layers.push_back(bn1);
@@ -324,14 +348,7 @@ void UserBlock::Analysis(){
                     }
                 }
 
-                // Insert ReLU after bn2 (now at base+4 after first insert)
-                Operatorr* relu2_op = new ReLU(random, true);
-                Model_Layer* relu2_layer = new Model_Layer(relu2_op, layer_id++);
-                forward_layers.insert(forward_layers.begin() + base + 4, relu2_layer);
-
-                // Wire relu2 between bn2 and conv3
-                Model_Layer* bn2 = forward_layers[base + 4];
-                Model_Layer* conv3 = forward_layers[base + 6]; // shifted
+                // Rewire relu2: bn2 -> relu2 -> conv3
                 bn2->next_layers.clear();
                 bn2->next_layers.push_back(relu2_layer);
                 relu2_layer->previous_layers.push_back(bn2);
@@ -342,15 +359,6 @@ void UserBlock::Analysis(){
                         break;
                     }
                 }
-
-                // Layout after insertions:
-                // base+0:conv1, +1:bn1, +2:relu1, +3:conv2, +4:bn2, +5:relu2,
-                // +6:conv3, +7:bn3, +8:relu(existing), +9:ds_conv, +10:ds_bn
-                Model_Layer* block_input = forward_layers[base]->previous_layers[0];
-                Model_Layer* bn3 = forward_layers[base + 7];
-                Model_Layer* relu_existing = forward_layers[base + 8];
-                Model_Layer* ds_conv = forward_layers[base + 9];
-                Model_Layer* ds_bn = forward_layers[base + 10];
 
                 // Downsample path should start from block_input, not from relu
                 for (auto it = ds_conv->previous_layers.begin(); it != ds_conv->previous_layers.end(); ) {
@@ -374,12 +382,7 @@ void UserBlock::Analysis(){
                     else ++it;
                 }
 
-                // Create Add layer
-                Operatorr* add_op = new AddOp();
-                Model_Layer* add_layer = new Model_Layer(add_op, layer_id++);
-                forward_layers.push_back(add_layer);
-
-                // Wire: bn3 -> Add, ds_bn -> Add, Add -> relu_existing
+                // Wire Add layer: bn3 -> Add, ds_bn -> Add, Add -> relu_existing
                 bn3->next_layers.push_back(add_layer);
                 add_layer->previous_layers.push_back(bn3);
                 ds_bn->next_layers.push_back(add_layer);
@@ -391,13 +394,36 @@ void UserBlock::Analysis(){
             {
                 int base = forward_layers.size() - 7; // index of conv1 in this block
 
+                // Save layer pointers before we start inserting
+                Model_Layer* conv1 = forward_layers[base];
+                Model_Layer* bn1 = forward_layers[base + 1];
+                Model_Layer* conv2 = forward_layers[base + 2];
+                Model_Layer* bn2 = forward_layers[base + 3];
+                Model_Layer* conv3 = forward_layers[base + 4];
+                Model_Layer* bn3 = forward_layers[base + 5];
+                Model_Layer* relu_existing = forward_layers[base + 6];
+                Model_Layer* block_input = conv1->previous_layers[0];
+
+                // Insert ReLU after bn2 (from back to front to keep indices valid)
+                Operatorr* relu2_op = new ReLU(random, true);
+                Model_Layer* relu2_layer = new Model_Layer(relu2_op, layer_id++);
+                forward_layers.insert(forward_layers.begin() + base + 4, relu2_layer);
+
                 // Insert ReLU after bn1
                 Operatorr* relu1_op = new ReLU(random, true);
                 Model_Layer* relu1_layer = new Model_Layer(relu1_op, layer_id++);
                 forward_layers.insert(forward_layers.begin() + base + 2, relu1_layer);
 
-                Model_Layer* bn1 = forward_layers[base + 1];
-                Model_Layer* conv2 = forward_layers[base + 3];
+                // Move the existing relu to the end (after Add)
+                forward_layers.erase(forward_layers.begin() + base + 8);
+                // Create Add layer
+                Operatorr* add_op = new AddOp();
+                Model_Layer* add_layer = new Model_Layer(add_op, layer_id++);
+                // Order: ... bn3, Add, relu_existing
+                forward_layers.push_back(add_layer);
+                forward_layers.push_back(relu_existing);
+
+                // Rewire relu1: bn1 -> relu1 -> conv2
                 bn1->next_layers.clear();
                 bn1->next_layers.push_back(relu1_layer);
                 relu1_layer->previous_layers.push_back(bn1);
@@ -409,13 +435,7 @@ void UserBlock::Analysis(){
                     }
                 }
 
-                // Insert ReLU after bn2 (now at base+4)
-                Operatorr* relu2_op = new ReLU(random, true);
-                Model_Layer* relu2_layer = new Model_Layer(relu2_op, layer_id++);
-                forward_layers.insert(forward_layers.begin() + base + 4, relu2_layer);
-
-                Model_Layer* bn2 = forward_layers[base + 4];
-                Model_Layer* conv3 = forward_layers[base + 6];
+                // Rewire relu2: bn2 -> relu2 -> conv3
                 bn2->next_layers.clear();
                 bn2->next_layers.push_back(relu2_layer);
                 relu2_layer->previous_layers.push_back(bn2);
@@ -427,13 +447,6 @@ void UserBlock::Analysis(){
                     }
                 }
 
-                // Layout after insertions:
-                // base+0:conv1, +1:bn1, +2:relu1, +3:conv2, +4:bn2, +5:relu2,
-                // +6:conv3, +7:bn3, +8:relu(existing)
-                Model_Layer* block_input = forward_layers[base]->previous_layers[0];
-                Model_Layer* bn3 = forward_layers[base + 7];
-                Model_Layer* relu_existing = forward_layers[base + 8];
-
                 // bn3 output goes to Add, not directly to relu
                 for (auto it = relu_existing->previous_layers.begin(); it != relu_existing->previous_layers.end(); ) {
                     if (*it == bn3) it = relu_existing->previous_layers.erase(it);
@@ -444,12 +457,7 @@ void UserBlock::Analysis(){
                     else ++it;
                 }
 
-                // Create Add layer
-                Operatorr* add_op = new AddOp();
-                Model_Layer* add_layer = new Model_Layer(add_op, layer_id++);
-                forward_layers.push_back(add_layer);
-
-                // Wire: bn3 -> Add, block_input -> Add, Add -> relu_existing
+                // Wire Add layer: bn3 -> Add, block_input -> Add, Add -> relu_existing
                 bn3->next_layers.push_back(add_layer);
                 add_layer->previous_layers.push_back(bn3);
                 add_layer->previous_layers.push_back(block_input);
