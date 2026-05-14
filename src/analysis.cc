@@ -1542,6 +1542,14 @@ void layer_second_pass_scheduling_kernels_ascend(){
             kernel_list.back().inputs.insert(current_layer->d_output);
             kernel_list.back().outputs.insert(current_layer->d_input);
         }
+        else if (current_layer->operatorr->type==OperatorType::Add_T)
+        {
+            // Add 层反向：梯度直接透传（d_input = d_output）
+            // 需要创建一个反向 kernel，使 init_hook_nodes 能生成对应的反向 Hook_Node
+            kernel_list.emplace_back(AscendKernelType::A_Add, current_layer);
+            kernel_list.back().inputs.insert(current_layer->d_output);
+            kernel_list.back().outputs.insert(current_layer->d_output);
+        }
         
     }
 }
