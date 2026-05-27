@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# 用于kernel级别时间采样的对齐，在hook级别已弃用。
 # -*- coding: utf-8 -*-
 import pandas as pd
 
