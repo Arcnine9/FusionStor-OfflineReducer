@@ -3647,9 +3647,9 @@ void scheduling_prefetch(){
     bool unlimited_mode = (migration_policy_str == "UNLIMITED");
     bool aggressive_mode = (migration_policy_str == "AGGRESSIVE" || migration_policy_str == "MINDSPEED" || unlimited_mode);
     double coverage_ratio = aggressive_mode ? (unlimited_mode ? 9999.0 : 2.0) : 1.0;
-    long min_offload_size = aggressive_mode ? (256 * 1024) : (1024 * 1024);
+    long min_offload_size = unlimited_mode ? 0 : (aggressive_mode ? (256 * 1024) : (1024 * 1024));
     bool allow_unknown = aggressive_mode || can_get_unknown_tensor;
-    double round_decay = aggressive_mode ? 0.80 : 1.0;
+    double round_decay = unlimited_mode ? 0.0 : (aggressive_mode ? 0.80 : 1.0);
     long effective_target = target_mem_line;
     // ===== Extra Wait Budget Pool =====
     double extra_wait_budget_us = 0;
@@ -4294,7 +4294,7 @@ void scheduling_prefetch(){
         if (unlimited_mode || curr_interval->time_estimated > cpu_safe_time * coverage_ratio)
         {
             /* code */
-            if (!check_CPU_OK(CPU_line - curr_interval->the_tensor->size_in_byte))    //If already full, end this loop iteration
+            if (!unlimited_mode && !check_CPU_OK(CPU_line - curr_interval->the_tensor->size_in_byte))    //If already full, end this loop iteration
             {
                 curr_interval->is_offloaded = true;
                 continue;
@@ -4322,13 +4322,12 @@ void scheduling_prefetch(){
                 bool can_offload = false;
 
                 if (unlimited_mode) {
-                    // UNLIMITED: ignore bandwidth model, but still need eviction_clear > eviction_start
+                    // UNLIMITED: ignore bandwidth model, but wait_d2h must be at least one hook after d2h launch
                     int eviction_start_index = get_tid_by_kid(curr_interval->kernelLevel_interval[0]);
                     int prefetch_start_index = get_tid_by_kid(curr_interval->kernelLevel_interval[1]);
-                    // Reserve at least 1 hook node for transfer to finish
-                    pcie_eviction_clear_index = std::min(eviction_start_index + 1, prefetch_start_index - 1);
+                    pcie_eviction_clear_index = eviction_start_index + 1;
                     pcie_prefetch_index = prefetch_start_index;
-                    can_offload = (pcie_prefetch_index > pcie_eviction_clear_index + 1);
+                    can_offload = (pcie_prefetch_index > pcie_eviction_clear_index);
                 } else {
                     //NEW: Use PCIe estimation to get the finishing index
                     pcie_eviction_clear_index = gpu2pcie_BWgiveIndx(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
@@ -4415,10 +4414,10 @@ void scheduling_prefetch(){
                 bool can_offload = false;
 
                 if (unlimited_mode) {
-                    // UNLIMITED: ignore bandwidth model, use ideal boundaries
-                    eviction_clear_index = get_tid_by_kid(curr_interval->kernelLevel_interval[0]);
+                    // UNLIMITED: ignore bandwidth model, but wait_d2h must be at least one hook after d2h launch
+                    eviction_clear_index = get_tid_by_kid(curr_interval->kernelLevel_interval[0]) + 1;
                     prefetch_start_index = get_tid_by_kid(curr_interval->kernelLevel_interval[1]);
-                    can_offload = (prefetch_start_index != get_tid_by_kid(curr_interval->kernelLevel_interval[0]));
+                    can_offload = (prefetch_start_index > eviction_clear_index);
                 } else {
                     //Find the finished(clear) index
                     double eviction_finish_time = hookNode_time_table[get_tid_by_kid(curr_interval->kernelLevel_interval[0])] + cpu_movement_estimated_time;
@@ -4477,7 +4476,7 @@ void scheduling_prefetch(){
             CPU_add_update_interval(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0], curr_interval->kernelLevel_interval[1]);
 
             // ===== MEM_PRIORITY: early stop when peak is below target =====
-            if (aggressive_mode) {
+            if (aggressive_mode && !unlimited_mode) {
                 long current_hill = 0;
                 for (int k = 0; k < hook_num; k++) {
                     if (GPU_resident_memory_estimation[k] > current_hill) current_hill = GPU_resident_memory_estimation[k];
@@ -4724,7 +4723,7 @@ void scheduling_prefetch(){
         int iindx = current_interv->original_prefetch_index;
         while (iindx > current_interv->evict_finish_index + 1)
         {
-            long threshold = aggressive_mode ? (long)(target_mem_line * 0.90) : target_mem_line;
+            long threshold = unlimited_mode ? 0 : (aggressive_mode ? (long)(target_mem_line * 0.90) : target_mem_line);
             if (threshold > GPU_resident_memory_estimation[iindx - 1])
             {
                 iindx--;

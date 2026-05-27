@@ -39,8 +39,17 @@ class DataMovementHint {
         from(from), to(to), issued_time(issued_time), tensor(tensor) {
       Assert(to != NOT_KNOWN);
     }
+    int event_priority() const {
+      if (from == NOT_KNOWN && to == IN_GPU) return 0;  // extract
+      if (from == IN_GPU  && to == IN_CPU) return 1;   // d2h launch
+      if (from == IN_CPU  && to == IN_CPU) return 2;   // wait_d2h
+      if (from == IN_CPU  && to == IN_GPU) return 3;   // h2d launch
+      if (from == IN_GPU  && to == IN_GPU) return 4;   // wait_h2d
+      return 5;
+    }
     bool operator<(const DataMovementHint& rhs) const {
-      return issued_time < rhs.issued_time;
+      if (issued_time != rhs.issued_time) return issued_time < rhs.issued_time;
+      return event_priority() < rhs.event_priority();
     }
     
     PageLocation from;
