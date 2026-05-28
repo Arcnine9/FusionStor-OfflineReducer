@@ -4066,6 +4066,14 @@ void scheduling_prefetch(){
         {
             break;
         }
+        // Skip looped (cross-batch) intervals — not supported by online swap_manager
+        // Use hook index (not kernel index) because get_tid_by_kid mapping may wrap around
+        if (curr_interval->is_looped || 
+            get_tid_by_kid(curr_interval->kernelLevel_interval[1]) < get_tid_by_kid(curr_interval->kernelLevel_interval[0]))
+        {
+            curr_interval->is_offloaded = true;
+            continue;
+        }
         if(can_offload_global_weight==false)
         {
             if (curr_interval->the_tensor->is_global_weight)
@@ -4322,12 +4330,15 @@ void scheduling_prefetch(){
                 bool can_offload = false;
 
                 if (unlimited_mode) {
-                    // UNLIMITED: ignore bandwidth model, but wait_d2h must be at least one hook after d2h launch
+                    // UNLIMITED: ignore bandwidth model, but h2d at 80% of interval to avoid tensor staying in CPU too long
                     int eviction_start_index = get_tid_by_kid(curr_interval->kernelLevel_interval[0]);
                     int prefetch_start_index = get_tid_by_kid(curr_interval->kernelLevel_interval[1]);
                     pcie_eviction_clear_index = eviction_start_index + 1;
-                    pcie_prefetch_index = prefetch_start_index;
-                    can_offload = (pcie_prefetch_index > pcie_eviction_clear_index);
+                    int gap = prefetch_start_index - pcie_eviction_clear_index;
+                    pcie_prefetch_index = pcie_eviction_clear_index + gap * 8 / 10;
+                    if (pcie_prefetch_index <= pcie_eviction_clear_index)
+                        pcie_prefetch_index = pcie_eviction_clear_index + 1;
+                    can_offload = (prefetch_start_index > pcie_eviction_clear_index + 1);
                 } else {
                     //NEW: Use PCIe estimation to get the finishing index
                     pcie_eviction_clear_index = gpu2pcie_BWgiveIndx(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
@@ -4414,10 +4425,15 @@ void scheduling_prefetch(){
                 bool can_offload = false;
 
                 if (unlimited_mode) {
-                    // UNLIMITED: ignore bandwidth model, but wait_d2h must be at least one hook after d2h launch
+                    // UNLIMITED: ignore bandwidth model, but h2d at 80% of interval to avoid tensor staying in CPU too long
                     eviction_clear_index = get_tid_by_kid(curr_interval->kernelLevel_interval[0]) + 1;
                     prefetch_start_index = get_tid_by_kid(curr_interval->kernelLevel_interval[1]);
-                    can_offload = (prefetch_start_index > eviction_clear_index);
+                    int gap = prefetch_start_index - eviction_clear_index;
+                    int mid_prefetch = eviction_clear_index + gap * 8 / 10;
+                    if (mid_prefetch <= eviction_clear_index)
+                        mid_prefetch = eviction_clear_index + 1;
+                    prefetch_start_index = mid_prefetch;
+                    can_offload = (get_tid_by_kid(curr_interval->kernelLevel_interval[1]) > eviction_clear_index + 1);
                 } else {
                     //Find the finished(clear) index
                     double eviction_finish_time = hookNode_time_table[get_tid_by_kid(curr_interval->kernelLevel_interval[0])] + cpu_movement_estimated_time;
