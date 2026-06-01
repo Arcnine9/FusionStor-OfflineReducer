@@ -676,19 +676,11 @@ int main(int argc, char *argv[]) {
     }
 
     // Output layer info
+    // Note: layers.config output removed because Hook IDs are not yet assigned
+    //       at this point (all zeros). Use layers_end.config instead, which is
+    //       output after init_hook_nodes() with correct Hook IDs.
     if (is_transformer == 1) {
-        {
-            RedirStdOut r("layers.config");
-            for (size_t i = 0; i < forward_ops.size(); i++)
-                forward_ops[i]->print();
-        }
         transformer_scheduling_kernels();
-    } else {
-        {
-            RedirStdOut r("layers.config");
-            for (size_t i = 0; i < forward_layers.size(); i++)
-                forward_layers[i]->print();
-        }
     }
     //Output kernel info
     {
@@ -877,14 +869,14 @@ int main(int argc, char *argv[]) {
             print_prefetch_table();
         }
     }
-    // Output layer info
+    // Output layer info (final version with correct Hook IDs)
     if (is_transformer == 1) {
+        transformer_scheduling_kernels();
         {
-            RedirStdOut r("layers.config");
+            RedirStdOut r("layers_end.config");
             for (size_t i = 0; i < forward_ops.size(); i++)
                 forward_ops[i]->print();
         }
-        transformer_scheduling_kernels();
     } else {
         {
             RedirStdOut r("layers_end.config");
