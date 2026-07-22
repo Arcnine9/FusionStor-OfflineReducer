@@ -3065,10 +3065,14 @@ int gpu2ssd_BWgiveIndx(long tensor_size, int offload_index){
     int curr_index = offload_index;
     while (rest_size > 0 && curr_index < kernel_list.size())
     {
-        if (!gpu2ssd_BW_estimation[curr_index].full)
+        int hook_idx = get_tid_by_kid(curr_index);
+        // SSD shares the PCIe link with CPU, so the usable bandwidth is the minimum of
+        // the SSD-to-NVMe budget and the shared GPU-to-CPU PCIe budget.
+        if (!gpu2ssd_BW_estimation[curr_index].full && !gpu2pcie_BW_estimation[hook_idx].full)
         {
-            rest_size -= (gpu2ssd_BW_estimation[curr_index].capacity - gpu2ssd_BW_estimation[curr_index].estimation);
-            
+            long ssd_avail = gpu2ssd_BW_estimation[curr_index].capacity - gpu2ssd_BW_estimation[curr_index].estimation;
+            long pcie_avail = gpu2pcie_BW_estimation[hook_idx].capacity - gpu2pcie_BW_estimation[hook_idx].estimation;
+            rest_size -= std::min(ssd_avail, pcie_avail);
         }
         if (rest_size <= 0 || curr_index == kernel_list.size()-1)
         {
@@ -3111,32 +3115,31 @@ void gpu2ssd_BWsim(long tensor_size, int offload_index){
     while (rest_size > 0 && curr_index < kernel_list.size())
     {
         int hook_idx = get_tid_by_kid(curr_index);  // CPU arrays are indexed by hook id
-        if (!gpu2ssd_BW_estimation[curr_index].full)
+        // SSD shares the PCIe link with CPU, so usable capacity is the minimum.
+        if (!gpu2ssd_BW_estimation[curr_index].full && !gpu2pcie_BW_estimation[hook_idx].full)
         {
-            //
-            if (rest_size + gpu2ssd_BW_estimation[curr_index].estimation > gpu2ssd_BW_estimation[curr_index].capacity)
+            long ssd_avail = gpu2ssd_BW_estimation[curr_index].capacity - gpu2ssd_BW_estimation[curr_index].estimation;
+            long pcie_avail = gpu2pcie_BW_estimation[hook_idx].capacity - gpu2pcie_BW_estimation[hook_idx].estimation;
+            long avail = std::min(ssd_avail, pcie_avail);
+            if (avail > 0)
             {
-                long used = gpu2ssd_BW_estimation[curr_index].capacity - gpu2ssd_BW_estimation[curr_index].estimation;
-                rest_size -= used;
-                gpu2pcie_BW_estimation[hook_idx].estimation += used;
-                if (gpu2pcie_BW_estimation[hook_idx].estimation >= gpu2pcie_BW_estimation[hook_idx].capacity)
+                if (rest_size > avail)
                 {
-                    gpu2pcie_BW_estimation[hook_idx].full = true;
+                    rest_size -= avail;
+                    gpu2ssd_BW_estimation[curr_index].estimation += avail;
+                    gpu2pcie_BW_estimation[hook_idx].estimation += avail;
                 }
-                
-                gpu2ssd_BW_estimation[curr_index].estimation = gpu2ssd_BW_estimation[curr_index].capacity;
-                gpu2ssd_BW_estimation[curr_index].full = true;
+                else
+                {
+                    gpu2ssd_BW_estimation[curr_index].estimation += rest_size;
+                    gpu2pcie_BW_estimation[hook_idx].estimation += rest_size;
+                    rest_size = 0;
+                }
+                if (gpu2ssd_BW_estimation[curr_index].estimation >= gpu2ssd_BW_estimation[curr_index].capacity)
+                    gpu2ssd_BW_estimation[curr_index].full = true;
+                if (gpu2pcie_BW_estimation[hook_idx].estimation >= gpu2pcie_BW_estimation[hook_idx].capacity)
+                    gpu2pcie_BW_estimation[hook_idx].full = true;
             }
-            else
-            {
-                gpu2ssd_BW_estimation[curr_index].estimation += rest_size;
-                gpu2pcie_BW_estimation[hook_idx].estimation += rest_size;
-                if (gpu2pcie_BW_estimation[hook_idx].estimation >= gpu2pcie_BW_estimation[hook_idx].capacity)
-                {
-                    gpu2pcie_BW_estimation[hook_idx].full = true;
-                }
-                rest_size = -1;
-            }                
         }
         if (rest_size <= 0 || curr_index == kernel_list.size()-1)
         {
@@ -3219,10 +3222,14 @@ int ssd2gpu_BWgiveIndx(long tensor_size, int needed_index){
     int curr_index = needed_index - 1;
     while (rest_size > 0 && curr_index >= 0)
     {
-        if (!ssd2gpu_BW_estimation[curr_index].full)
+        int hook_idx = get_tid_by_kid(curr_index);
+        // SSD shares the PCIe link with CPU, so the usable bandwidth is the minimum of
+        // the NVMe-to-SSD budget and the shared CPU-to-GPU PCIe budget.
+        if (!ssd2gpu_BW_estimation[curr_index].full && !pcie2gpu_BW_estimation[hook_idx].full)
         {
-            rest_size -= (ssd2gpu_BW_estimation[curr_index].capacity - ssd2gpu_BW_estimation[curr_index].estimation);
-            
+            long ssd_avail = ssd2gpu_BW_estimation[curr_index].capacity - ssd2gpu_BW_estimation[curr_index].estimation;
+            long pcie_avail = pcie2gpu_BW_estimation[hook_idx].capacity - pcie2gpu_BW_estimation[hook_idx].estimation;
+            rest_size -= std::min(ssd_avail, pcie_avail);
         }
         if (rest_size <= 0 || curr_index == 0)
         {
@@ -3261,32 +3268,31 @@ void ssd2gpu_BWsim(long tensor_size, int fetch_index){
     while (rest_size > 0 && curr_index < kernel_list.size() )
     {
         int hook_idx = get_tid_by_kid(curr_index);  // CPU arrays are indexed by hook id
-        if (!ssd2gpu_BW_estimation[curr_index].full)
+        // SSD shares the PCIe link with CPU, so usable capacity is the minimum.
+        if (!ssd2gpu_BW_estimation[curr_index].full && !pcie2gpu_BW_estimation[hook_idx].full)
         {
-            //
-            if (rest_size + ssd2gpu_BW_estimation[curr_index].estimation > ssd2gpu_BW_estimation[curr_index].capacity)
+            long ssd_avail = ssd2gpu_BW_estimation[curr_index].capacity - ssd2gpu_BW_estimation[curr_index].estimation;
+            long pcie_avail = pcie2gpu_BW_estimation[hook_idx].capacity - pcie2gpu_BW_estimation[hook_idx].estimation;
+            long avail = std::min(ssd_avail, pcie_avail);
+            if (avail > 0)
             {
-                long used = ssd2gpu_BW_estimation[curr_index].capacity - ssd2gpu_BW_estimation[curr_index].estimation;
-                rest_size -= used;
-                pcie2gpu_BW_estimation[hook_idx].estimation += used;
-                if (pcie2gpu_BW_estimation[hook_idx].estimation >= pcie2gpu_BW_estimation[hook_idx].capacity)
+                if (rest_size > avail)
                 {
-                    pcie2gpu_BW_estimation[hook_idx].full = true;
+                    rest_size -= avail;
+                    ssd2gpu_BW_estimation[curr_index].estimation += avail;
+                    pcie2gpu_BW_estimation[hook_idx].estimation += avail;
                 }
-                
-                ssd2gpu_BW_estimation[curr_index].estimation = ssd2gpu_BW_estimation[curr_index].capacity;
-                ssd2gpu_BW_estimation[curr_index].full = true;
+                else
+                {
+                    ssd2gpu_BW_estimation[curr_index].estimation += rest_size;
+                    pcie2gpu_BW_estimation[hook_idx].estimation += rest_size;
+                    rest_size = 0;
+                }
+                if (ssd2gpu_BW_estimation[curr_index].estimation >= ssd2gpu_BW_estimation[curr_index].capacity)
+                    ssd2gpu_BW_estimation[curr_index].full = true;
+                if (pcie2gpu_BW_estimation[hook_idx].estimation >= pcie2gpu_BW_estimation[hook_idx].capacity)
+                    pcie2gpu_BW_estimation[hook_idx].full = true;
             }
-            else
-            {
-                ssd2gpu_BW_estimation[curr_index].estimation += rest_size;
-                pcie2gpu_BW_estimation[hook_idx].estimation += rest_size;
-                if (pcie2gpu_BW_estimation[hook_idx].estimation >= pcie2gpu_BW_estimation[hook_idx].capacity)
-                {
-                    pcie2gpu_BW_estimation[hook_idx].full = true;
-                }
-                rest_size = -1;
-            }                
         }
         if (rest_size <= 0 || curr_index == kernel_list.size()-1)
         {
@@ -3633,10 +3639,13 @@ void scheduling_prefetch(){
 
     for (int i = 0; i < kernel_num; i++)
     {
-        ssd2gpu_BW_estimation[i].capacity = SSD_PCIe_bandwidth_GBps*1024*1024*1024/1000000*(hookNode_time_table[i+1] - hookNode_time_table[i]);
+        int hook_i = get_tid_by_kid(i);
+        int hook_next = get_tid_by_kid(i + 1);
+        double duration_us = hookNode_time_table[hook_next] - hookNode_time_table[hook_i];
+        ssd2gpu_BW_estimation[i].capacity = SSD_PCIe_bandwidth_GBps*1024*1024*1024/1000000*duration_us;
         ssd2gpu_BW_estimation[i].estimation = 0;
         ssd2gpu_BW_estimation[i].full = false;
-        gpu2ssd_BW_estimation[i].capacity = SSD_PCIe_bandwidth_GBps*1024*1024*1024/1000000*(hookNode_time_table[i+1] - hookNode_time_table[i]);
+        gpu2ssd_BW_estimation[i].capacity = SSD_PCIe_bandwidth_GBps*1024*1024*1024/1000000*duration_us;
         gpu2ssd_BW_estimation[i].estimation = 0;
         gpu2ssd_BW_estimation[i].full = false;
     }
@@ -4153,9 +4162,8 @@ void scheduling_prefetch(){
 
         bool use_ssd_path = false;
 
-        // SSD path is only used as an overflow when CPU memory cannot hold the tensor.
+        // Try SSD path first if enabled and the hiding interval is long enough to amortize SSD latency.
         if (enable_ssd_path && !unlimited_mode &&
-            !check_CPU_OK(CPU_line - curr_interval->the_tensor->size_in_byte) &&
             curr_interval->time_estimated > ssd_safe_time * coverage_ratio)
         {
             if (!curr_interval->is_looped)  // Non-looped SSD path
