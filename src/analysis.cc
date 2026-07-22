@@ -3109,16 +3109,18 @@ void gpu2ssd_BWsim(long tensor_size, int offload_index){
     int curr_index = offload_index;
     while (rest_size > 0 && curr_index < kernel_list.size())
     {
+        int hook_idx = get_tid_by_kid(curr_index);  // CPU arrays are indexed by hook id
         if (!gpu2ssd_BW_estimation[curr_index].full)
         {
             //
             if (rest_size + gpu2ssd_BW_estimation[curr_index].estimation > gpu2ssd_BW_estimation[curr_index].capacity)
             {
-                rest_size -= (gpu2ssd_BW_estimation[curr_index].capacity - gpu2ssd_BW_estimation[curr_index].estimation);
-                gpu2pcie_BW_estimation[curr_index].estimation += (gpu2ssd_BW_estimation[curr_index].capacity - gpu2ssd_BW_estimation[curr_index].estimation);
-                if (gpu2pcie_BW_estimation[curr_index].estimation >= gpu2pcie_BW_estimation[curr_index].capacity)
+                long used = gpu2ssd_BW_estimation[curr_index].capacity - gpu2ssd_BW_estimation[curr_index].estimation;
+                rest_size -= used;
+                gpu2pcie_BW_estimation[hook_idx].estimation += used;
+                if (gpu2pcie_BW_estimation[hook_idx].estimation >= gpu2pcie_BW_estimation[hook_idx].capacity)
                 {
-                    gpu2pcie_BW_estimation[curr_index].full = true;
+                    gpu2pcie_BW_estimation[hook_idx].full = true;
                 }
                 
                 gpu2ssd_BW_estimation[curr_index].estimation = gpu2ssd_BW_estimation[curr_index].capacity;
@@ -3127,10 +3129,10 @@ void gpu2ssd_BWsim(long tensor_size, int offload_index){
             else
             {
                 gpu2ssd_BW_estimation[curr_index].estimation += rest_size;
-                gpu2pcie_BW_estimation[curr_index].estimation += rest_size;
-                if (gpu2pcie_BW_estimation[curr_index].estimation >= gpu2pcie_BW_estimation[curr_index].capacity)
+                gpu2pcie_BW_estimation[hook_idx].estimation += rest_size;
+                if (gpu2pcie_BW_estimation[hook_idx].estimation >= gpu2pcie_BW_estimation[hook_idx].capacity)
                 {
-                    gpu2pcie_BW_estimation[curr_index].full = true;
+                    gpu2pcie_BW_estimation[hook_idx].full = true;
                 }
                 rest_size = -1;
             }                
@@ -3257,16 +3259,18 @@ void ssd2gpu_BWsim(long tensor_size, int fetch_index){
     int curr_index = fetch_index;
     while (rest_size > 0 && curr_index < kernel_list.size() )
     {
+        int hook_idx = get_tid_by_kid(curr_index);  // CPU arrays are indexed by hook id
         if (!ssd2gpu_BW_estimation[curr_index].full)
         {
             //
             if (rest_size + ssd2gpu_BW_estimation[curr_index].estimation > ssd2gpu_BW_estimation[curr_index].capacity)
             {
-                rest_size -= (ssd2gpu_BW_estimation[curr_index].capacity - ssd2gpu_BW_estimation[curr_index].estimation);
-                pcie2gpu_BW_estimation[curr_index].estimation += (ssd2gpu_BW_estimation[curr_index].capacity - ssd2gpu_BW_estimation[curr_index].estimation);
-                if (pcie2gpu_BW_estimation[curr_index].estimation >= pcie2gpu_BW_estimation[curr_index].capacity)
+                long used = ssd2gpu_BW_estimation[curr_index].capacity - ssd2gpu_BW_estimation[curr_index].estimation;
+                rest_size -= used;
+                pcie2gpu_BW_estimation[hook_idx].estimation += used;
+                if (pcie2gpu_BW_estimation[hook_idx].estimation >= pcie2gpu_BW_estimation[hook_idx].capacity)
                 {
-                    pcie2gpu_BW_estimation[curr_index].full = true;
+                    pcie2gpu_BW_estimation[hook_idx].full = true;
                 }
                 
                 ssd2gpu_BW_estimation[curr_index].estimation = ssd2gpu_BW_estimation[curr_index].capacity;
@@ -3275,10 +3279,10 @@ void ssd2gpu_BWsim(long tensor_size, int fetch_index){
             else
             {
                 ssd2gpu_BW_estimation[curr_index].estimation += rest_size;
-                pcie2gpu_BW_estimation[curr_index].estimation += rest_size;
-                if (pcie2gpu_BW_estimation[curr_index].estimation >= pcie2gpu_BW_estimation[curr_index].capacity)
+                pcie2gpu_BW_estimation[hook_idx].estimation += rest_size;
+                if (pcie2gpu_BW_estimation[hook_idx].estimation >= pcie2gpu_BW_estimation[hook_idx].capacity)
                 {
-                    pcie2gpu_BW_estimation[curr_index].full = true;
+                    pcie2gpu_BW_estimation[hook_idx].full = true;
                 }
                 rest_size = -1;
             }                
@@ -3566,6 +3570,7 @@ void print_offloading_flashneuron(){
 
 
 void scheduling_prefetch(){
+    std::cerr << "[scheduling_prefetch] start" << std::endl;
     // if (migration_policy_str=="DEEPUM")
     // {
     //     for (int i = 0; i < kernel_list.size(); i++)
@@ -3625,6 +3630,7 @@ void scheduling_prefetch(){
         gpu2pcie_BW_estimation[i].estimation = 0;
         gpu2pcie_BW_estimation[i].full = false;
     }
+    std::cerr << "[scheduling_prefetch] CPU BW init done" << std::endl;
     for (int i = 0; i < kernel_num; i++)
     {
         ssd2gpu_BW_estimation[i].capacity = SSD_PCIe_bandwidth_GBps*1024*1024*1024/1000000*(hookNode_time_table[i+1] - hookNode_time_table[i]);
@@ -3634,6 +3640,7 @@ void scheduling_prefetch(){
         gpu2ssd_BW_estimation[i].estimation = 0;
         gpu2ssd_BW_estimation[i].full = false;
     }
+    std::cerr << "[scheduling_prefetch] SSD BW init done" << std::endl;
 
 
     if(migration_policy_str=="G10GDSSSD" || migration_policy_str=="G10GDSFULL"){ //For GDS-based baselines, do some loosen on the target line 
@@ -3965,11 +3972,15 @@ void scheduling_prefetch(){
 
 
     //Schedule the prefetches and pre-evictions, Go through all the intervals, from largest to shortest
+    std::cerr << "[scheduling_prefetch] start main loop, intervals=" << interval_list.size() << std::endl;
     int cold_period_iter = 0;
     int tot_iter_num = interval_list.size();
 
     for (int i = 0; i < tot_iter_num; i++)
     {
+        if (i % 100 == 0) {
+            std::cerr << "[scheduling_prefetch] interval " << i << "/" << tot_iter_num << std::endl;
+        }
         if (check_GPU_OK(effective_target))    //If already OK, end this loop
         {
             if (aggressive_mode && effective_target > (long)(target_mem_line * 0.70)) {
@@ -4146,11 +4157,16 @@ void scheduling_prefetch(){
 
         bool use_ssd_path = false;
 
+        std::cerr << "[scheduling_prefetch] interval " << i << " tensor=" << curr_interval->the_tensor->tensor_id << " size=" << curr_interval->the_tensor->size_in_byte << " time=" << curr_interval->time_estimated << std::endl;
+
+        std::cerr << "[scheduling_prefetch] interval " << i << " computing safe times" << std::endl;
+
         // Try SSD path first if the hiding interval is long enough to amortize SSD latency.
         if (!unlimited_mode && curr_interval->time_estimated > ssd_safe_time * coverage_ratio)
         {
             if (!curr_interval->is_looped)  // Non-looped SSD path
             {
+                std::cerr << "[scheduling_prefetch] interval " << i << " SSD non-looped path, kid_range=[" << curr_interval->kernelLevel_interval[0] << "," << curr_interval->kernelLevel_interval[1] << "]" << std::endl;
                 // BW helpers work in kernel-id space; event issued_time must be hook id.
                 int ssd_eviction_kid = gpu2ssd_BWgiveIndx(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
                 Assert(ssd_eviction_kid >= 0);
@@ -4159,9 +4175,11 @@ void scheduling_prefetch(){
                 int ssd_prefetch_kid = ssd2gpu_BWgiveIndx(curr_interval->the_tensor->size_in_byte * 1.0, curr_interval->kernelLevel_interval[1]);
                 Assert(ssd_prefetch_kid >= 0);
                 int ssd_prefetch_hid = get_tid_by_kid(ssd_prefetch_kid);
+                std::cerr << "[scheduling_prefetch] interval " << i << " SSD eviction kid=" << ssd_eviction_kid << " hid=" << ssd_eviction_hid << " prefetch kid=" << ssd_prefetch_kid << " hid=" << ssd_prefetch_hid << std::endl;
 
                 if (ssd_prefetch_kid > ssd_eviction_kid + 1)
                 {
+                    std::cerr << "[scheduling_prefetch] interval " << i << " SSD chosen, generating events" << std::endl;
                     // Extract tensor at birth
                     DataMovementHint pre_alloc(PageLocation::NOT_KNOWN, PageLocation::IN_GPU, get_tid_by_kid(curr_interval->the_tensor->live_interval[0]), curr_interval->the_tensor);
                     movement_hints.push_back(pre_alloc);
@@ -4256,9 +4274,11 @@ void scheduling_prefetch(){
             }
         }
 
+        std::cerr << "[scheduling_prefetch] interval " << i << " use_ssd_path=" << use_ssd_path << ", entering CPU fallback check" << std::endl;
         // Fall back to CPU path if SSD path is not chosen.
         if (!use_ssd_path && (unlimited_mode || curr_interval->time_estimated > cpu_safe_time * coverage_ratio))
         {
+            std::cerr << "[scheduling_prefetch] interval " << i << " CPU path entered" << std::endl;
             /* code */
             if (!unlimited_mode && !check_CPU_OK(CPU_line - curr_interval->the_tensor->size_in_byte))    //If already full, end this loop iteration
             {
@@ -4465,11 +4485,13 @@ void scheduling_prefetch(){
             }
             // =============================================================
         }        
+        std::cerr << "[scheduling_prefetch] interval " << i << " done" << std::endl;
         
 
     }
 
 
+    std::cerr << "[scheduling_prefetch] main loop done" << std::endl;
     std::cout<<"tag unknown failed count: "<<tag_failed_count<<std::endl;
     std::cout<<"Cold_iter: "<<cold_period_iter<<", Interval_list_size: "<<interval_list.size()<<std::endl;
 
