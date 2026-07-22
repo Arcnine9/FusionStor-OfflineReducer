@@ -42,9 +42,12 @@ class DataMovementHint {
     int event_priority() const {
       if (from == NOT_KNOWN && to == IN_GPU) return 0;  // extract
       if (from == IN_GPU  && to == IN_CPU) return 1;   // d2h launch
+      if (from == IN_GPU  && to == IN_SSD) return 1;   // d2s launch (same phase as d2h)
       if (from == IN_CPU  && to == IN_CPU) return 2;   // wait_d2h
+      if (from == IN_SSD  && to == IN_SSD) return 2;   // wait_d2s (same phase as wait_d2h)
       if (from == IN_CPU  && to == IN_GPU) return 3;   // h2d launch
-      if (from == IN_GPU  && to == IN_GPU) return 4;   // wait_h2d
+      if (from == IN_SSD  && to == IN_GPU) return 3;   // s2d launch (same phase as h2d)
+      if (from == IN_GPU  && to == IN_GPU) return 4;   // wait_h2d / wait_s2d
       return 5;
     }
     bool operator<(const DataMovementHint& rhs) const {

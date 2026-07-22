@@ -370,9 +370,10 @@ class Hidding_Interval
     bool is_looped;
     bool is_offloaded;
     bool is_really_offloaded;
+    bool is_ssd_offload;   // true if this interval is offloaded via SSD path
     long GPU_mem_line;
     Tensor* the_tensor;
-    Hidding_Interval(Tensor* t, long GPU_line){the_tensor = t; is_looped = false; is_offloaded = false; is_really_offloaded =false; GPU_mem_line = GPU_line; original_prefetch_index = -1; evict_finish_index = -1;};
+    Hidding_Interval(Tensor* t, long GPU_line){the_tensor = t; is_looped = false; is_offloaded = false; is_really_offloaded =false; is_ssd_offload = false; GPU_mem_line = GPU_line; original_prefetch_index = -1; evict_finish_index = -1;};
     void print();
 };
 

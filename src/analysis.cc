@@ -3610,24 +3610,29 @@ void scheduling_prefetch(){
     }
 
     //Initialize the BW estimation arrays
-    // ssd2gpu_BW_estimation.resize(kernel_num);
+    // SSD arrays are indexed by kernel id (matching gpu2ssd/ssd2gpu helpers);
+    // CPU arrays are indexed by hook id (matching gpu2pcie/pcie2gpu helpers).
+    ssd2gpu_BW_estimation.resize(kernel_num);
     pcie2gpu_BW_estimation.resize(hook_num);
-    // gpu2ssd_BW_estimation.resize(kernel_num);
+    gpu2ssd_BW_estimation.resize(kernel_num);
     gpu2pcie_BW_estimation.resize(hook_num);
     for (int i = 0; i < hook_num; i++)
     {
-        // ssd2gpu_BW_estimation[i].capacity = SSD_PCIe_bandwidth_GBps*1024*1024*1024/1000000*(hookNode_time_table[i+1] - hookNode_time_table[i]);
-        // ssd2gpu_BW_estimation[i].estimation = 0;
-        // ssd2gpu_BW_estimation[i].full = false;
-        // gpu2ssd_BW_estimation[i].capacity = SSD_PCIe_bandwidth_GBps*1024*1024*1024/1000000*(hookNode_time_table[i+1] - hookNode_time_table[i]);
-        // gpu2ssd_BW_estimation[i].estimation = 0;
-        // gpu2ssd_BW_estimation[i].full = false;
         pcie2gpu_BW_estimation[i].capacity = CPU_PCIe_bandwidth_GBps*1024*1024*1024/1000000*(hookNode_time_table[i+1] - hookNode_time_table[i]);
         pcie2gpu_BW_estimation[i].estimation = 0;
         pcie2gpu_BW_estimation[i].full = false;
         gpu2pcie_BW_estimation[i].capacity = CPU_PCIe_bandwidth_GBps*1024*1024*1024/1000000*(hookNode_time_table[i+1] - hookNode_time_table[i]);
         gpu2pcie_BW_estimation[i].estimation = 0;
         gpu2pcie_BW_estimation[i].full = false;
+    }
+    for (int i = 0; i < kernel_num; i++)
+    {
+        ssd2gpu_BW_estimation[i].capacity = SSD_PCIe_bandwidth_GBps*1024*1024*1024/1000000*(hookNode_time_table[i+1] - hookNode_time_table[i]);
+        ssd2gpu_BW_estimation[i].estimation = 0;
+        ssd2gpu_BW_estimation[i].full = false;
+        gpu2ssd_BW_estimation[i].capacity = SSD_PCIe_bandwidth_GBps*1024*1024*1024/1000000*(hookNode_time_table[i+1] - hookNode_time_table[i]);
+        gpu2ssd_BW_estimation[i].estimation = 0;
+        gpu2ssd_BW_estimation[i].full = false;
     }
 
 
@@ -4122,184 +4127,137 @@ void scheduling_prefetch(){
 
 
 
-        // double ssd_safe_time = 2*(SSD_latency_us + system_latency_us + curr_interval->the_tensor->size_in_byte / (double)(SSD_PCIe_bandwidth_GBps*1024*1024*1024/1000000));
-        // double ssd_movement_estimated_time = ssd_safe_time / 2;
-        // double delta_time = delta_parameter * ssd_movement_estimated_time; //TODO: Very Important, we need to Prune this
-        // ssd_safe_time += delta_time;
-        // double ssd_prefetch_estimated_time = ssd_movement_estimated_time + delta_time;
+        double ssd_safe_time = 0.0;
+        double ssd_movement_estimated_time = 0.0;
+        double ssd_prefetch_estimated_time = 0.0;
+        if (!unlimited_mode) {
+            ssd_safe_time = 2*(SSD_latency_us + system_latency_us + curr_interval->the_tensor->size_in_byte / (double)(SSD_PCIe_bandwidth_GBps*1024*1024*1024/1000000));
+            ssd_movement_estimated_time = ssd_safe_time / 2;
+            double delta_time = delta_parameter * ssd_movement_estimated_time;
+            ssd_safe_time += delta_time;
+            ssd_prefetch_estimated_time = ssd_movement_estimated_time + delta_time;
+        }
 
         double cpu_safe_time = 2*(system_latency_us + curr_interval->the_tensor->size_in_byte / (double)(CPU_PCIe_bandwidth_GBps*1024*1024*1024/1000000));
         double cpu_movement_estimated_time = cpu_safe_time / 2;
-        double delta_cpu_time = delta_parameter * cpu_movement_estimated_time; //TODO: Very Important, we need to Prune this
+        double delta_cpu_time = delta_parameter * cpu_movement_estimated_time;
         cpu_safe_time += delta_cpu_time;
         double cpu_prefetch_estimated_time = cpu_movement_estimated_time + delta_cpu_time;
 
-        // if (curr_interval->time_estimated > ssd_safe_time)
-        // {
-        //     if (!curr_interval->is_looped)  //Not looped
-        //     {
-                
-        //         //Find the  ideal  finished(clear) index
-        //         double eviction_finish_time = hookNode_time_table[curr_interval->kernelLevel_interval[0]] + ssd_movement_estimated_time;
-        //         int eviction_clear_index = -1;
-        //         for (int j = curr_interval->kernelLevel_interval[0]; j < curr_interval->kernelLevel_interval[1]; j++)
-        //         {
-        //             if (hookNode_time_table[j] <= eviction_finish_time && hookNode_time_table[j+1] > eviction_finish_time)
-        //             {
-        //                 eviction_clear_index = j;
-        //                 break;
-        //             }
-        //         }
-        //         Assert(eviction_clear_index >= 0);
+        bool use_ssd_path = false;
 
+        // Try SSD path first if the hiding interval is long enough to amortize SSD latency.
+        if (!unlimited_mode && curr_interval->time_estimated > ssd_safe_time * coverage_ratio)
+        {
+            if (!curr_interval->is_looped)  // Non-looped SSD path
+            {
+                // BW helpers work in kernel-id space; event issued_time must be hook id.
+                int ssd_eviction_kid = gpu2ssd_BWgiveIndx(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
+                Assert(ssd_eviction_kid >= 0);
+                int ssd_eviction_hid = get_tid_by_kid(ssd_eviction_kid);
 
-        //         //NEW: Use PCIe estimation to get the finishing index
-        //         int pcie_eviction_clear_index = -1;
-        //         pcie_eviction_clear_index = gpu2ssd_BWcheck(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0], eviction_clear_index);
+                int ssd_prefetch_kid = ssd2gpu_BWgiveIndx(curr_interval->the_tensor->size_in_byte * 1.0, curr_interval->kernelLevel_interval[1]);
+                Assert(ssd_prefetch_kid >= 0);
+                int ssd_prefetch_hid = get_tid_by_kid(ssd_prefetch_kid);
 
+                if (ssd_prefetch_kid > ssd_eviction_kid + 1)
+                {
+                    // Extract tensor at birth
+                    DataMovementHint pre_alloc(PageLocation::NOT_KNOWN, PageLocation::IN_GPU, get_tid_by_kid(curr_interval->the_tensor->live_interval[0]), curr_interval->the_tensor);
+                    movement_hints.push_back(pre_alloc);
 
-        //         //Second calculate the prefetch ideal index
-        //         // double prefetch_start_time_precise = hookNode_time_table[curr_interval->kernelLevel_interval[1]] - ssd_prefetch_estimated_time;
-        //         // int prefetch_start_index = -1;
-        //         // for (int j = curr_interval->kernelLevel_interval[0]; j < curr_interval->kernelLevel_interval[1]; j++)
-        //         // {
-        //         //     if (hookNode_time_table[j] <= prefetch_start_time_precise && hookNode_time_table[j+1] > prefetch_start_time_precise)
-        //         //     {
-        //         //         prefetch_start_index = j;
-        //         //         break;
-        //         //     }
-        //         // }
-        //         // Assert(prefetch_start_index>=0);
+                    // Launch d2s
+                    DataMovementHint pre_evict(PageLocation::IN_GPU, PageLocation::IN_SSD, get_tid_by_kid(curr_interval->kernelLevel_interval[0]), curr_interval->the_tensor);
+                    movement_hints.push_back(pre_evict);
 
-        //         int pcie_prefetch_index = -1;
+                    // Wait d2s and release NPU memory
+                    DataMovementHint pre_evictEnd(PageLocation::IN_SSD, PageLocation::IN_SSD, ssd_eviction_hid, curr_interval->the_tensor);
+                    movement_hints.push_back(pre_evictEnd);
 
+                    // Wait s2d (prefetch finishes just before the tensor is needed)
+                    DataMovementHint pre_fetchEnd(PageLocation::IN_GPU, PageLocation::IN_GPU, get_tid_by_kid(curr_interval->kernelLevel_interval[1]) - 1, curr_interval->the_tensor);
+                    movement_hints.push_back(pre_fetchEnd);
 
+                    curr_interval->the_tensor->is_choosed_to_evict = true;
+                    curr_interval->is_really_offloaded = true;
+                    curr_interval->is_ssd_offload = true;
+                    curr_interval->original_prefetch_index = ssd_prefetch_hid;
+                    curr_interval->evict_finish_index = ssd_eviction_hid;
+                    offloeded_local_intervals.push_back(curr_interval);
 
-        //         if (pcie_eviction_clear_index==-1 && check_CPU_OK(CPU_line - curr_interval->the_tensor->size_in_byte)) //SSD is not OK, CPU is OK
-        //         {
-        //             //Calculate cpu-prefetch-index
-        //             pcie_prefetch_index = pcie2gpu_BWgiveIndx(curr_interval->the_tensor->size_in_byte*1.0, curr_interval->kernelLevel_interval[1]);
-        //             Assert(pcie_prefetch_index >=0);
-        //             // Get cpu eviction finish index
-        //             pcie_eviction_clear_index = gpu2pcie_BWgiveIndx(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
-        //             Assert(pcie_eviction_clear_index >=0);
+                    if (!unlimited_mode) {
+                        ssd2gpu_BWsim(curr_interval->the_tensor->size_in_byte, ssd_prefetch_kid);
+                        gpu2ssd_BWsim(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
+                    }
 
-        //             if(pcie_prefetch_index > pcie_eviction_clear_index){
-        //                 //First schedule the pre-eviction
-        //                 DataMovementHint pre_evict(PageLocation::NOT_KNOWN, PageLocation::IN_CPU, curr_interval->kernelLevel_interval[0], curr_interval->the_tensor);
-        //                 movement_hints.push_back(pre_evict);
-        //                 curr_interval->the_tensor->is_choosed_to_evict = true;
-        //                 curr_interval->is_really_offloaded = true;
+                    // Reduce estimated GPU memory footprint between d2s completion and prefetch
+                    for (int j = ssd_eviction_hid + 1; j < ssd_prefetch_hid; j++)
+                    {
+                        GPU_resident_memory_estimation[j] -= curr_interval->the_tensor->size_in_byte;
+                    }
+                    curr_interval->is_offloaded = true;
+                    use_ssd_path = true;
+                }
+            }
+            else  // Looped SSD path
+            {
+                double eviction_finish_time = hookNode_time_table[get_tid_by_kid(curr_interval->kernelLevel_interval[0])] + ssd_movement_estimated_time;
+                int eviction_clear_index = -1;
+                for (int j = get_tid_by_kid(curr_interval->kernelLevel_interval[0]); j < get_tid_by_kid(curr_interval->kernelLevel_interval[1]) + hook_num; j++)
+                {
+                    if (hookNode_time_table_extended[j] <= eviction_finish_time && hookNode_time_table_extended[j+1] > eviction_finish_time)
+                    {
+                        eviction_clear_index = j;
+                        break;
+                    }
+                }
+                Assert(eviction_clear_index >= 0);
 
-        //                 // DataMovementHint pre_fetch(PageLocation::NOT_KNOWN, PageLocation::IN_GPU, pcie_prefetch_index, curr_interval->the_tensor);
-        //                 // movement_hints.push_back(pre_fetch);
-        //                 curr_interval->original_prefetch_index = pcie_prefetch_index;
-        //                 curr_interval->evict_finish_index = pcie_eviction_clear_index;
-        //                 offloeded_local_intervals.push_back(curr_interval);
+                double prefetch_start_time_precise = hookNode_time_table_extended[get_tid_by_kid(curr_interval->kernelLevel_interval[1]) + hook_num] - ssd_prefetch_estimated_time;
+                int prefetch_start_index = -1;
+                for (int j = get_tid_by_kid(curr_interval->kernelLevel_interval[0]); j < get_tid_by_kid(curr_interval->kernelLevel_interval[1]) + hook_num; j++)
+                {
+                    if (hookNode_time_table_extended[j] <= prefetch_start_time_precise && hookNode_time_table_extended[j+1] > prefetch_start_time_precise)
+                    {
+                        prefetch_start_index = j;
+                        break;
+                    }
+                }
+                Assert(prefetch_start_index >= 0);
 
-        //                 pcie2gpu_BWsim(curr_interval->the_tensor->size_in_byte, pcie_prefetch_index);
-        //                 gpu2pcie_BWsim(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
-        //                 CPU_add_update_interval(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0], curr_interval->kernelLevel_interval[1]);
+                if (prefetch_start_index != get_tid_by_kid(curr_interval->kernelLevel_interval[0]))
+                {
+                    DataMovementHint pre_alloc(PageLocation::NOT_KNOWN, PageLocation::IN_GPU, get_tid_by_kid(curr_interval->the_tensor->live_interval[0]), curr_interval->the_tensor);
+                    movement_hints.push_back(pre_alloc);
 
-        //             }
-        //             else{
-        //                 curr_interval->is_offloaded  = true;
-        //                 continue;
-        //             }
-        //         }
-        //         else
-        //         {
-        //             //Calculate ssd-prefetch-index
-        //             pcie_prefetch_index = ssd2gpu_BWgiveIndx(curr_interval->the_tensor->size_in_byte*1.0, curr_interval->kernelLevel_interval[1]);
-        //             Assert(pcie_prefetch_index >=0);
-        //             // Get cpu eviction finish index
-        //             pcie_eviction_clear_index = gpu2ssd_BWgiveIndx(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
-        //             Assert(pcie_eviction_clear_index >=0);
+                    DataMovementHint pre_evict(PageLocation::IN_GPU, PageLocation::IN_SSD, get_tid_by_kid(curr_interval->kernelLevel_interval[0]), curr_interval->the_tensor);
+                    movement_hints.push_back(pre_evict);
 
-        //             if(pcie_prefetch_index > pcie_eviction_clear_index){
-        //                 //First schedule the pre-eviction
-        //                 DataMovementHint pre_evict(PageLocation::NOT_KNOWN, PageLocation::IN_SSD, curr_interval->kernelLevel_interval[0], curr_interval->the_tensor);
-        //                 movement_hints.push_back(pre_evict);
-        //                 curr_interval->the_tensor->is_choosed_to_evict = true;
-        //                 curr_interval->is_really_offloaded = true;
+                    DataMovementHint pre_evictEnd(PageLocation::IN_SSD, PageLocation::IN_SSD, eviction_clear_index % hook_num, curr_interval->the_tensor);
+                    movement_hints.push_back(pre_evictEnd);
 
-        //                 // DataMovementHint pre_fetch(PageLocation::NOT_KNOWN, PageLocation::IN_GPU, pcie_prefetch_index, curr_interval->the_tensor);
-        //                 // movement_hints.push_back(pre_fetch);
-        //                 curr_interval->original_prefetch_index = pcie_prefetch_index;
-        //                 curr_interval->evict_finish_index = pcie_eviction_clear_index;
-        //                 offloeded_local_intervals.push_back(curr_interval);
+                    DataMovementHint pre_fetchEnd(PageLocation::IN_GPU, PageLocation::IN_GPU, get_tid_by_kid(curr_interval->kernelLevel_interval[1]) - 1, curr_interval->the_tensor);
+                    movement_hints.push_back(pre_fetchEnd);
 
-        //                 ssd2gpu_BWsim(curr_interval->the_tensor->size_in_byte, pcie_prefetch_index);
-        //                 gpu2ssd_BWsim(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
-        //             }
-        //             else{
-        //                 curr_interval->is_offloaded = true;
-        //                 continue;
-        //             }
-        //         }
-                
-        //         //minus mem
-        //         Assert(pcie_eviction_clear_index>=0);
-        //         for (int j = pcie_eviction_clear_index + 1; j < pcie_prefetch_index; j++)
-        //         {
-        //             GPU_resident_memory_estimation[j] -= curr_interval->the_tensor->size_in_byte;
-        //         }
-        //         curr_interval->is_offloaded = true;
-        //     }
-        //     else
-        //     {           
-        //         //Find the finished(clear) index
-        //         double eviction_finish_time = hookNode_time_table[curr_interval->kernelLevel_interval[0]] + ssd_movement_estimated_time;
-        //         int eviction_clear_index = -1;
-        //         for (int j = curr_interval->kernelLevel_interval[0]; j < curr_interval->kernelLevel_interval[1] + kernel_num; j++)  // j is the extended table index
-        //         {
-        //             if (hookNode_time_table_extended[j] <= eviction_finish_time && hookNode_time_table_extended[j+1] > eviction_finish_time)
-        //             {
-        //                 eviction_clear_index = j;
-        //                 break;
-        //             }
-        //         }
-        //         Assert(eviction_clear_index >= 0);
+                    curr_interval->the_tensor->is_choosed_to_evict = true;
+                    curr_interval->is_really_offloaded = true;
+                    curr_interval->is_ssd_offload = true;
+                    curr_interval->original_prefetch_index = prefetch_start_index % hook_num;
+                    curr_interval->evict_finish_index = eviction_clear_index % hook_num;
+                    offloeded_local_intervals.push_back(curr_interval);
 
+                    for (int j = eviction_clear_index + 1; j < prefetch_start_index; j++)
+                    {
+                        GPU_resident_memory_estimation[(j % hook_num)] -= curr_interval->the_tensor->size_in_byte;
+                    }
+                    curr_interval->is_offloaded = true;
+                    use_ssd_path = true;
+                }
+            }
+        }
 
-        //         //Second schedule the prefetch
-        //         double prefetch_start_time_precise = hookNode_time_table_extended[curr_interval->kernelLevel_interval[1] + kernel_num] - ssd_prefetch_estimated_time;
-        //         int prefetch_start_index = -1;
-        //         for (int j = curr_interval->kernelLevel_interval[0]; j < curr_interval->kernelLevel_interval[1] + kernel_num; j++)
-        //         {
-        //             if (hookNode_time_table_extended[j] <= prefetch_start_time_precise && hookNode_time_table_extended[j+1] > prefetch_start_time_precise)
-        //             {
-        //                 prefetch_start_index = j;
-        //                 break;
-        //             }
-        //         }
-        //         Assert(prefetch_start_index>=0);
-
-        //         if (prefetch_start_index!=curr_interval->kernelLevel_interval[0])
-        //         {
-        //             //First schedule the pre-eviction
-        //             DataMovementHint pre_evict(PageLocation::NOT_KNOWN, PageLocation::IN_SSD, curr_interval->kernelLevel_interval[0], curr_interval->the_tensor);
-        //             movement_hints.push_back(pre_evict);
-        //             curr_interval->the_tensor->is_choosed_to_evict = true;
-        //             curr_interval->is_really_offloaded = true;
-
-        //             DataMovementHint pre_fetch(PageLocation::NOT_KNOWN, PageLocation::IN_GPU, prefetch_start_index % kernel_num, curr_interval->the_tensor);
-        //             movement_hints.push_back(pre_fetch);
-        //         }
-                
-
-        //         //minus mem
-        //         for (int j = eviction_clear_index + 1; j < prefetch_start_index; j++)
-        //         {
-        //             GPU_resident_memory_estimation[(j%kernel_num)] -= curr_interval->the_tensor->size_in_byte;
-        //         }
-        //         curr_interval->is_offloaded = true;
-        //     }
-            
-            
-        // }
-        // else if (curr_interval->time_estimated > cpu_safe_time)
-        if (unlimited_mode || curr_interval->time_estimated > cpu_safe_time * coverage_ratio)
+        // Fall back to CPU path if SSD path is not chosen.
+        if (!use_ssd_path && (unlimited_mode || curr_interval->time_estimated > cpu_safe_time * coverage_ratio))
         {
             /* code */
             if (!unlimited_mode && !check_CPU_OK(CPU_line - curr_interval->the_tensor->size_in_byte))    //If already full, end this loop iteration
@@ -4751,8 +4709,13 @@ void scheduling_prefetch(){
         }
         // MEM_PRIORITY: keep default prefetch timing; sync cost is accepted for lower memory
         
-        DataMovementHint pre_fetch(PageLocation::IN_CPU, PageLocation::IN_GPU, iindx - 1, current_interv->the_tensor);
-        movement_hints.push_back(pre_fetch);
+        if (current_interv->is_ssd_offload) {
+            DataMovementHint pre_fetch(PageLocation::IN_SSD, PageLocation::IN_GPU, iindx - 1, current_interv->the_tensor);
+            movement_hints.push_back(pre_fetch);
+        } else {
+            DataMovementHint pre_fetch(PageLocation::IN_CPU, PageLocation::IN_GPU, iindx - 1, current_interv->the_tensor);
+            movement_hints.push_back(pre_fetch);
+        }
 
         //plus mem
         for (int j = iindx; j < current_interv->original_prefetch_index; j++)
