@@ -83,6 +83,7 @@ extern double SSD_write_latency_us;
 extern double SSD_latency_us; // Upper bound
 extern double delta_parameter;
 extern double extra_wait_budget_ratio;
+extern bool enable_ssd_path;
 
 // Tensor configurations
 extern long long memory_offset_intermediate;
@@ -575,6 +576,7 @@ int main(int argc, char *argv[]) {
         // ===== Simulation general =====
         else if (command == "is_UVM")                   { is_UVM = std::stoi(value) != 0; }
         else if (command == "use_prefetch")             { use_prefetch = std::stoi(value) != 0; }
+        else if (command == "enable_ssd_path")          { enable_ssd_path = std::stoi(value) != 0; }
         else if (command == "eviction_policy")          { eviction_policy_str = value; }
         else if (command == "migration_policy")         { migration_policy_str = value; }
         else if (command == "can_offload_global_weight") { can_offload_global_weight = std::stoi(value) != 0; }
