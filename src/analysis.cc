@@ -3576,6 +3576,92 @@ void print_offloading_flashneuron(){
 
 
 
+// L2 adaptive CPU offload plan. All hookNode_time_table values are microseconds.
+// A plan reserves the currently available PCIe capacity, then moves H2D later when
+// the interval is too short. The resulting consumer stall is charged to a global
+// budget instead of being hidden by an unconstrained UNLIMITED schedule.
+struct L2OffloadPlan {
+    bool feasible = false;
+    int eviction_index = -1;
+    int prefetch_index = -1;
+    double stall_us = 0.0;
+    double pressure_area = 0.0;  // byte * us, only above the memory target
+};
+
+static L2OffloadPlan evaluate_l2_plan(Hidding_Interval* interval) {
+    L2OffloadPlan plan;
+    if (interval == nullptr || interval->is_looped || interval->the_tensor == nullptr)
+        return plan;
+
+    const int hook_num = hook_nodes.size();
+    const int start = get_tid_by_kid(interval->kernelLevel_interval[0]);
+    const int consumer = get_tid_by_kid(interval->kernelLevel_interval[1]);
+    if (start < 0 || consumer <= 0 || consumer > hook_num)
+        return plan;
+
+    const long size = interval->the_tensor->size_in_byte;
+    const double bw_bytes_per_us = CPU_PCIe_bandwidth_GBps * 1024.0 * 1024.0 * 1024.0 / 1000000.0;
+    if (bw_bytes_per_us <= 0)
+        return plan;
+
+    const double one_way_us = system_latency_us + size / bw_bytes_per_us;
+    const double required_one_way_us = one_way_us * (1.0 + std::max(0.0, delta_parameter));
+    const int l0_eviction = gpu2pcie_BWgiveIndx(size, interval->kernelLevel_interval[0]);
+    const int l0_prefetch = pcie2gpu_BWgiveIndx(size, interval->kernelLevel_interval[1]);
+    const double l0_safe_time_us = (2.0 + std::max(0.0, delta_parameter)) * one_way_us;
+    const bool hidden_by_l0 = interval->time_estimated > l0_safe_time_us &&
+                              l0_prefetch > l0_eviction + 1;
+
+    int eviction;
+    int prefetch;
+    if (hidden_by_l0) {
+        eviction = l0_eviction;
+        prefetch = l0_prefetch;
+    } else {
+        // Bounded-stall fallback: wait for D2H at the next hook and release
+        // immediately. Unlike the old wait-budget prototype, this remains
+        // feasible when earlier transfers have saturated the BW table.
+        eviction = start + 1;
+        const int ideal_prefetch = pcie2gpu_BWgiveIndx_ideal(size, interval->kernelLevel_interval[1]);
+        prefetch = std::max(eviction + 2, ideal_prefetch);
+    }
+
+    // The online event format launches H2D at prefetch_index - 1. Keep at
+    // least one hook between D2H release and H2D launch, as the L0 path does.
+    if (eviction < 0 || eviction + 1 >= consumer || eviction + 2 > consumer ||
+        prefetch < eviction + 2 || prefetch > consumer)
+        return plan;
+
+    if (hidden_by_l0) {
+        plan.stall_us = 0.0;
+    } else {
+        double queued_d2h_us = 0.0;
+        for (int j = start; j <= eviction && j < hook_num; ++j)
+            queued_d2h_us += gpu2pcie_BW_estimation[j].estimation / bw_bytes_per_us;
+        const double available_d2h_us = hookNode_time_table[eviction] - hookNode_time_table[start];
+        const double d2h_stall_us = std::max(0.0, required_one_way_us + queued_d2h_us - available_d2h_us);
+
+        const int launch = std::max(0, prefetch - 1);
+        double queued_h2d_us = 0.0;
+        for (int j = launch; j < consumer && j < hook_num; ++j)
+            queued_h2d_us += pcie2gpu_BW_estimation[j].estimation / bw_bytes_per_us;
+        const double available_h2d_us = hookNode_time_table[consumer] - hookNode_time_table[launch];
+        const double h2d_stall_us = std::max(0.0, required_one_way_us + queued_h2d_us - available_h2d_us);
+        plan.stall_us = d2h_stall_us + h2d_stall_us;
+    }
+
+    for (int j = eviction; j < prefetch && j < hook_num; ++j) {
+        if (GPU_resident_memory_estimation[j] > interval->GPU_mem_line) {
+            plan.pressure_area += size * (hookNode_time_table[j + 1] - hookNode_time_table[j]);
+        }
+    }
+    plan.feasible = true;
+    plan.eviction_index = eviction;
+    plan.prefetch_index = prefetch;
+    return plan;
+}
+
+
 void scheduling_prefetch(){
     // if (migration_policy_str=="DEEPUM")
     // {
@@ -3664,29 +3750,38 @@ void scheduling_prefetch(){
     target_mem_line = loosen_parameter * target_mem_line;    
     std::cout<<"Target GPU memory line is: "<< target_mem_line << " bytes."<< "ready to alloc and dealloc"<<std::endl;
 
-    // ===== MINDSPEED-STYLE AGGRESSIVE MODE =====
+    // ===== Migration policies =====
     bool unlimited_mode = (migration_policy_str == "UNLIMITED");
+    bool l2_mode = (migration_policy_str == "L2" || migration_policy_str == "ADAPTIVE");
     bool aggressive_mode = (migration_policy_str == "AGGRESSIVE" || migration_policy_str == "MINDSPEED" || unlimited_mode);
     double coverage_ratio = aggressive_mode ? (unlimited_mode ? 9999.0 : 2.0) : 1.0;
     long min_offload_size = unlimited_mode ? 0 : (aggressive_mode ? (256 * 1024) : (1024 * 1024));
     bool allow_unknown = aggressive_mode || can_get_unknown_tensor;
     double round_decay = unlimited_mode ? 0.0 : (aggressive_mode ? 0.80 : 1.0);
     long effective_target = target_mem_line;
-    // ===== Extra Wait Budget Pool =====
+    // ===== Extra synchronous-wait budget (microseconds) =====
     double extra_wait_budget_us = 0;
+    double total_wait_budget_us = 0;
+    double max_wait_stall_us = 0;
     int wait_budget_used_count = 0;
     if (extra_wait_budget_ratio > 0 && !unlimited_mode) {
-        double total_compute_time_ms = hookNode_time_table[hook_num] - hookNode_time_table[0];
-        extra_wait_budget_us = total_compute_time_ms * 1000.0 * extra_wait_budget_ratio;
-        std::cout << "[WAIT-BUDGET] Extra wait budget: " << extra_wait_budget_us / 1000.0 
+        const double total_compute_time_us = hookNode_time_table[hook_num] - hookNode_time_table[0];
+        extra_wait_budget_us = total_compute_time_us * extra_wait_budget_ratio;
+        total_wait_budget_us = extra_wait_budget_us;
+        std::cout << "[WAIT-BUDGET] Extra wait budget: " << extra_wait_budget_us / 1000.0
                   << " ms (ratio=" << extra_wait_budget_ratio << ")" << std::endl;
     }
 
-    if (unlimited_mode) {
+    if (l2_mode) {
+        std::cout << "[L2] Adaptive NPU-CPU mode: prioritize zero-stall pressure reduction, "
+                  << "then maximize reduced pressure area per unit of synchronous wait" << std::endl;
+        if (enable_ssd_path)
+            std::cout << "[L2] SSD path ignored: L2 currently validates the NPU-CPU path only" << std::endl;
+    } else if (unlimited_mode) {
         std::cout << "[UNLIMITED] Mode enabled: NO time constraint, offload as much as possible" << std::endl;
     } else if (aggressive_mode) {
-        std::cout << "[AGGRESSIVE] Mode enabled: coverage_ratio=" << coverage_ratio 
-                  << ", min_size=" << min_offload_size 
+        std::cout << "[AGGRESSIVE] Mode enabled: coverage_ratio=" << coverage_ratio
+                  << ", min_size=" << min_offload_size
                   << ", round_decay=" << round_decay << std::endl;
     }
     // ============================================
@@ -4001,8 +4096,44 @@ void scheduling_prefetch(){
             cold_period_iter = interval_list.size();
         }
 
+        // Re-evaluate L2 plans after every committed transfer because both the
+        // remaining link capacity and the synchronous-wait budget have changed.
+        std::unordered_map<Hidding_Interval*, L2OffloadPlan> l2_plans;
+        if (l2_mode) {
+            for (Hidding_Interval* candidate : interval_list) {
+                if (!candidate->is_offloaded)
+                    l2_plans[candidate] = evaluate_l2_plan(candidate);
+            }
+        }
+
         //Sort the intervals
-        std::sort(interval_list.begin(), interval_list.end(), [](Hidding_Interval* a, Hidding_Interval* b){
+        std::sort(interval_list.begin(), interval_list.end(), [&](Hidding_Interval* a, Hidding_Interval* b){
+            if (l2_mode) {
+                if (a == b) return false;
+                if (a->is_offloaded != b->is_offloaded) return !a->is_offloaded;
+                const L2OffloadPlan& pa = l2_plans[a];
+                const L2OffloadPlan& pb = l2_plans[b];
+                const bool usable_a = pa.feasible && pa.pressure_area > 0 && pa.stall_us <= extra_wait_budget_us + 1e-6;
+                const bool usable_b = pb.feasible && pb.pressure_area > 0 && pb.stall_us <= extra_wait_budget_us + 1e-6;
+                const bool free_a = usable_a && pa.stall_us <= 1e-6;
+                const bool free_b = usable_b && pb.stall_us <= 1e-6;
+                if (free_a != free_b) return free_a;
+
+                if (!(free_a && free_b)) {
+                    if (usable_a != usable_b) return usable_a;
+                    if (!usable_a) {
+                        return a->time_estimated * a->the_tensor->size_in_byte >
+                               b->time_estimated * b->the_tensor->size_in_byte;
+                    }
+                    const double score_a = pa.pressure_area / (pa.stall_us + 1.0);
+                    const double score_b = pb.pressure_area / (pb.stall_us + 1.0);
+                    if (std::abs(score_a - score_b) > 1e-6) return score_a > score_b;
+                    return a->the_tensor->size_in_byte > b->the_tensor->size_in_byte;
+                }
+                // Both are L0-compatible: fall through to the original L0
+                // pressure-area comparator instead of introducing a new order.
+            }
+
             double area_can_reduce_a = 0;
             double area_can_reduce_b = 0;
 
@@ -4163,7 +4294,7 @@ void scheduling_prefetch(){
         bool use_ssd_path = false;
 
         // Try SSD path first if enabled and the hiding interval is long enough to amortize SSD latency.
-        if (enable_ssd_path && !unlimited_mode &&
+        if (enable_ssd_path && !l2_mode && !unlimited_mode &&
             curr_interval->time_estimated > ssd_safe_time * coverage_ratio)
         {
             if (!curr_interval->is_looped)  // Non-looped SSD path
@@ -4272,11 +4403,12 @@ void scheduling_prefetch(){
             }
         }
 
-        // Fall back to CPU path if SSD path is not chosen.
-        if (!use_ssd_path && (unlimited_mode || curr_interval->time_estimated > cpu_safe_time * coverage_ratio))
+        // Fall back to CPU path if SSD path is not chosen. Unlike L0, L2
+        // considers intervals shorter than the safe transfer time and pays a
+        // bounded consumer stall when that improves the memory/performance tradeoff.
+        if (!use_ssd_path && (l2_mode || unlimited_mode || curr_interval->time_estimated > cpu_safe_time * coverage_ratio))
         {
-            /* code */
-            if (!unlimited_mode && !check_CPU_OK(CPU_line - curr_interval->the_tensor->size_in_byte))    //If already full, end this loop iteration
+            if (!unlimited_mode && !check_CPU_OK(CPU_line - curr_interval->the_tensor->size_in_byte))
             {
                 curr_interval->is_offloaded = true;
                 continue;
@@ -4285,25 +4417,17 @@ void scheduling_prefetch(){
 
             if (!curr_interval->is_looped)  //Not looped
             {
-                
-                //Find the finished(clear) index
-                // double eviction_finish_time = hookNode_time_table[curr_interval->kernelLevel_interval[0]] + cpu_movement_estimated_time;
-                // int eviction_clear_index = -1;
-                // for (int j = curr_interval->kernelLevel_interval[0]; j < curr_interval->kernelLevel_interval[1]; j++)
-                // {
-                //     if (hookNode_time_table[j] <= eviction_finish_time && hookNode_time_table[j+1] > eviction_finish_time)
-                //     {
-                //         eviction_clear_index = j;
-                //         break;
-                //     }
-                // }
-                // Assert(eviction_clear_index >= 0);
-
                 int pcie_eviction_clear_index = -1;
                 int pcie_prefetch_index = -1;
                 bool can_offload = false;
 
-                if (unlimited_mode) {
+                if (l2_mode) {
+                    const L2OffloadPlan& plan = l2_plans[curr_interval];
+                    pcie_eviction_clear_index = plan.eviction_index;
+                    pcie_prefetch_index = plan.prefetch_index;
+                    can_offload = plan.feasible && plan.pressure_area > 0 &&
+                                  plan.stall_us <= extra_wait_budget_us + 1e-6;
+                } else if (unlimited_mode) {
                     // UNLIMITED: ignore bandwidth model, but h2d at 80% of interval to avoid tensor staying in CPU too long
                     int eviction_start_index = get_tid_by_kid(curr_interval->kernelLevel_interval[0]);
                     int prefetch_start_index = get_tid_by_kid(curr_interval->kernelLevel_interval[1]);
@@ -4314,44 +4438,16 @@ void scheduling_prefetch(){
                         pcie_prefetch_index = pcie_eviction_clear_index + 1;
                     can_offload = (prefetch_start_index > pcie_eviction_clear_index + 1);
                 } else {
-                    //NEW: Use PCIe estimation to get the finishing index
                     pcie_eviction_clear_index = gpu2pcie_BWgiveIndx(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
                     Assert(pcie_eviction_clear_index>=0);
-
                     pcie_prefetch_index = pcie2gpu_BWgiveIndx(curr_interval->the_tensor->size_in_byte*1.0, curr_interval->kernelLevel_interval[1]);
                     Assert(pcie_prefetch_index >=0);
                     can_offload = (pcie_prefetch_index > pcie_eviction_clear_index + 1);
-                    
-                    // ===== Extra Wait Budget Borrowing =====
-                    // If normal BW simulation says "no", try borrowing wait time from the pool.
-                    if (!can_offload && extra_wait_budget_us > 0) {
-                        int ideal_eviction_index = gpu2pcie_BWgiveIndx_ideal(
-                            curr_interval->the_tensor->size_in_byte, 
-                            curr_interval->kernelLevel_interval[0]
-                        );
-                        int ideal_prefetch_index = pcie2gpu_BWgiveIndx_ideal(
-                            curr_interval->the_tensor->size_in_byte, 
-                            curr_interval->kernelLevel_interval[1]
-                        );
-                        
-                        // Ideal BW must itself allow offload, otherwise even waiting won't help
-                        if (ideal_prefetch_index > ideal_eviction_index + 1) {
-                            double need_wait_us = 0;
-                            int from_idx = std::min(pcie_eviction_clear_index, ideal_eviction_index);
-                            int to_idx = std::max(pcie_eviction_clear_index, ideal_eviction_index);
-                            for (int j = from_idx; j < to_idx && j < hook_num; j++) {
-                                need_wait_us += (hookNode_time_table[j+1] - hookNode_time_table[j]) * 1000.0;
-                            }
-                            
-                            if (need_wait_us <= extra_wait_budget_us) {
-                                extra_wait_budget_us -= need_wait_us;
-                                pcie_eviction_clear_index = ideal_eviction_index;
-                                pcie_prefetch_index = ideal_prefetch_index;
-                                can_offload = true;
-                                wait_budget_used_count++;
-                            }
-                        }
-                    }
+                }
+
+                if (l2_mode && !can_offload) {
+                    curr_interval->is_offloaded = true;
+                    continue;
                 }
 
                 if (can_offload)
@@ -4379,6 +4475,18 @@ void scheduling_prefetch(){
                     if (!unlimited_mode) {
                         pcie2gpu_BWsim(curr_interval->the_tensor->size_in_byte, pcie_prefetch_index);
                         gpu2pcie_BWsim(curr_interval->the_tensor->size_in_byte, curr_interval->kernelLevel_interval[0]);
+                    }
+                    if (l2_mode) {
+                        const double stall_us = l2_plans[curr_interval].stall_us;
+                        extra_wait_budget_us = std::max(0.0, extra_wait_budget_us - stall_us);
+                        max_wait_stall_us = std::max(max_wait_stall_us, stall_us);
+                        if (stall_us > 1e-6) wait_budget_used_count++;
+                        std::cout << "[L2] tensor=" << curr_interval->the_tensor->tensor_id
+                                  << " size_mb=" << curr_interval->the_tensor->size_in_byte / 1048576.0
+                                  << " evict_hook=" << pcie_eviction_clear_index
+                                  << " prefetch_hook=" << pcie_prefetch_index
+                                  << " estimated_stall_ms=" << stall_us / 1000.0
+                                  << " remaining_budget_ms=" << extra_wait_budget_us / 1000.0 << std::endl;
                     }
                 }
 
@@ -4709,7 +4817,10 @@ void scheduling_prefetch(){
         std::cout<<"original_index: "<<current_interv->original_prefetch_index<<std::endl;
 
         int iindx = current_interv->original_prefetch_index;
-        while (iindx > current_interv->evict_finish_index + 1)
+        // L2 already chooses each prefetch point by its memory/stall score.
+        // The legacy backshift only sees one hook and can push another hook
+        // above the target, so keep the validated L2 plan unchanged.
+        while (!l2_mode && iindx > current_interv->evict_finish_index + 1)
         {
             long threshold = unlimited_mode ? 0 : (aggressive_mode ? (long)(target_mem_line * 0.90) : target_mem_line);
             if (threshold > GPU_resident_memory_estimation[iindx - 1])
@@ -4743,6 +4854,19 @@ void scheduling_prefetch(){
     print_GPU_mem_estimation();
     
     hill_mem = GPU_resident_memory_estimation[hill_index];
+
+    if (l2_mode) {
+        const long final_peak = *std::max_element(GPU_resident_memory_estimation.begin(),
+                                                  GPU_resident_memory_estimation.end());
+        const double used_wait_us = total_wait_budget_us - extra_wait_budget_us;
+        std::cout << "[L2-SUMMARY] estimated_stall_us=" << used_wait_us
+                  << " budget_us=" << total_wait_budget_us
+                  << " max_single_stall_us=" << max_wait_stall_us
+                  << " stalled_tensors=" << wait_budget_used_count
+                  << " offloaded_intervals=" << offloeded_local_intervals.size()
+                  << " peak_bytes=" << final_peak
+                  << " target_bytes=" << target_mem_line << std::endl;
+    }
 
     //Sort the intervals
      std::sort(interval_list.begin(), interval_list.end(), [](Hidding_Interval* a, Hidding_Interval* b){
