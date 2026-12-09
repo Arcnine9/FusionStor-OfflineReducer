@@ -3576,6 +3576,18 @@ void print_offloading_flashneuron(){
 
 
 
+// The online HookManager launches H2D only on backward hooks. An interval
+// ending in backward must therefore use original_prefetch_index >= N+2:
+// the actual H2D event is emitted at original_prefetch_index - 1.
+static int clamp_prefetch_to_backward(Hidding_Interval* interval, int index) {
+    const int forward_hooks = hook_nodes.size() / 2;
+    const int consumer = get_tid_by_kid(interval->kernelLevel_interval[1]);
+    if (consumer > forward_hooks)
+        return std::max(index, forward_hooks + 2);
+    return index;
+}
+
+
 // L2 adaptive CPU offload plan. All hookNode_time_table values are microseconds.
 // A plan reserves the currently available PCIe capacity, then moves H2D later when
 // the interval is too short. The resulting consumer stall is charged to a global
@@ -3625,6 +3637,8 @@ static L2OffloadPlan evaluate_l2_plan(Hidding_Interval* interval) {
         const int ideal_prefetch = pcie2gpu_BWgiveIndx_ideal(size, interval->kernelLevel_interval[1]);
         prefetch = std::max(eviction + 2, ideal_prefetch);
     }
+
+    prefetch = clamp_prefetch_to_backward(interval, prefetch);
 
     // The online event format launches H2D at prefetch_index - 1. Keep at
     // least one hook between D2H release and H2D launch, as the L0 path does.
@@ -4449,6 +4463,9 @@ void scheduling_prefetch(){
                     curr_interval->is_offloaded = true;
                     continue;
                 }
+                if (can_offload) {
+                    pcie_prefetch_index = clamp_prefetch_to_backward(curr_interval, pcie_prefetch_index);
+                }
 
                 if (can_offload)
                 {
@@ -4817,10 +4834,12 @@ void scheduling_prefetch(){
         std::cout<<"original_index: "<<current_interv->original_prefetch_index<<std::endl;
 
         int iindx = current_interv->original_prefetch_index;
+        const int min_iindx = clamp_prefetch_to_backward(
+            current_interv, current_interv->evict_finish_index + 2);
         // L2 already chooses each prefetch point by its memory/stall score.
         // The legacy backshift only sees one hook and can push another hook
         // above the target, so keep the validated L2 plan unchanged.
-        while (!l2_mode && iindx > current_interv->evict_finish_index + 1)
+        while (!l2_mode && iindx > min_iindx)
         {
             long threshold = unlimited_mode ? 0 : (aggressive_mode ? (long)(target_mem_line * 0.90) : target_mem_line);
             if (threshold > GPU_resident_memory_estimation[iindx - 1])

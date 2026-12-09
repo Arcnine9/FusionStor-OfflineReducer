@@ -45,6 +45,14 @@ OnlineTrainer 的逐步指标验证。
 
 `statistics/prefetch.config` 沿用原有格式，OnlineTrainer 无需新增事件类型。
 
+## 预取方向约束（所有策略）
+
+反向消费者的预取必须落在反向 hook。`clamp_prefetch_to_backward()` 将
+`original_prefetch_index` 下限设为 `N+2`，因为实际 H2D 在
+`original_prefetch_index-1` 发起；二次预取回移也遵守该下界。前向复用则保留
+FWD H2D，由 OnlineTrainer 的 pre-forward launch/wait 执行。
+`tests/test_l0_prefetch_direction.py` 覆盖 tensor379 的 L0 NaN 回归。
+
 ```bash
 cd OfflineReducer
 make -C src -j4
