@@ -80,6 +80,7 @@ extra_wait_budget_ratio 0.05
                 ("In_cpu", "In_cpu"): 2,
                 ("In_cpu", "In_gpu"): 3,
                 ("In_gpu", "In_gpu"): 4,
+                ("In_gpu", "Not_present"): 5,
             }
             lifecycles = {}
             pattern = re.compile(r"Issued Time: (\d+) Tensor: (\d+) From: (\w+), To: (\w+)")
@@ -93,8 +94,10 @@ extra_wait_budget_ratio 0.05
             complete = 0
             for lifecycle in lifecycles.values():
                 self.assertEqual(lifecycle, sorted(lifecycle))
-                if len(lifecycle) == 5:
-                    self.assertEqual([phase for _, phase in lifecycle], [0, 1, 2, 3, 4])
+                if len(lifecycle) in (5, 6):
+                    self.assertEqual([phase for _, phase in lifecycle[:5]], [0, 1, 2, 3, 4])
+                    if len(lifecycle) == 6:
+                        self.assertEqual(lifecycle[5][1], 5)
                     complete += 1
             self.assertGreater(complete, 0)
 

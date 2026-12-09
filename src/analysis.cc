@@ -4842,7 +4842,16 @@ void scheduling_prefetch(){
         while (!l2_mode && iindx > min_iindx)
         {
             long threshold = unlimited_mode ? 0 : (aggressive_mode ? (long)(target_mem_line * 0.90) : target_mem_line);
-            if (threshold > GPU_resident_memory_estimation[iindx - 1])
+            // Backshifting restores this tensor on every hook in
+            // [iindx-1, original_prefetch_index). Check the whole affected
+            // interval, not just the first hook, or another hook may exceed
+            // the target and make mem_estimate.config over-optimistic.
+            long candidate_peak = 0;
+            for (int j = iindx - 1; j < current_interv->original_prefetch_index; j++) {
+                candidate_peak = std::max(candidate_peak,
+                    (long)(GPU_resident_memory_estimation[j] + current_interv->the_tensor->size_in_byte));
+            }
+            if (threshold > candidate_peak)
             {
                 iindx--;
             }
@@ -4934,6 +4943,23 @@ void scheduling_prefetch(){
     //     print_GPU_mem_estimation();
     // }
     
+
+    // Match the pre-deallocation curve: a restored tensor must not stay on
+    // the NPU until batch clear. Emit an explicit post-backward release at
+    // its last consumer so OnlineTrainer can free the storage immediately.
+    std::unordered_set<Tensor*> emitted_releases;
+    const int forward_hooks = hook_num / 2;
+    for (Hidding_Interval* interval : offloeded_local_intervals) {
+        Tensor* tensor = interval->the_tensor;
+        if (!interval->is_really_offloaded || tensor->live_interval[1] < 0 ||
+            !emitted_releases.insert(tensor).second)
+            continue;
+        const int death_hook = get_tid_by_kid(tensor->live_interval[1]);
+        if (death_hook > forward_hooks && death_hook <= hook_num) {
+            movement_hints.emplace_back(PageLocation::IN_GPU, PageLocation::NOT_PRESENT,
+                                        death_hook, tensor);
+        }
+    }
 
     // sort the prefetch instructions according to the kernel_id issued
         sort(movement_hints.begin(), movement_hints.end());

@@ -43,7 +43,8 @@ OnlineTrainer 的逐步指标验证。
 [L2-SUMMARY] estimated_stall_us=... budget_us=... max_single_stall_us=... ...
 ```
 
-`statistics/prefetch.config` 沿用原有格式，OnlineTrainer 无需新增事件类型。
+`statistics/prefetch.config` 在原有事件之外，新增 `In_gpu -> Not_present` 的
+末次消费释放事件，使在线显存曲线与离线生命周期一致。
 
 ## 预取方向约束（所有策略）
 
@@ -60,7 +61,7 @@ make -C src -j4
 ```
 
 测试覆盖：低阈值下确实使用等待预算、累计等待不越界、只走 CPU 路径，以及每个
-迁移张量的 `extract → d2h → wait_d2h → h2d → wait_h2d` 顺序。
+迁移张量的 `extract → d2h → wait_d2h → h2d → wait_h2d → release` 顺序。
 
 若给定预算不足以达到目标阈值，`peak_bytes` 会高于 `target_bytes`；这表示该
 显存/延迟组合不可行，应提高等待预算或显存阈值，而不是把未达标方案当成最优解。
